@@ -1201,6 +1201,7 @@ void Screen::scroll_up(std::int32_t n) {
         // down by one — no row is copied. Only the new bottom row is blanked.
         const Cell blank = blank_cell();
         const bool keep = !on_alt_;
+        if (keep && history_epoch() != push_epoch_) ++rewrites_;   // history changed since the last push
         for (std::int32_t i = 0; i < n; ++i) {
             // The cap spans BOTH parts of history. The ring is sized for the
             // whole cap, so while the log still holds rows, a pushed row
@@ -1208,7 +1209,9 @@ void Screen::scroll_up(std::int32_t n) {
             // own recycling takes over, exactly as before.
             if (keep && log_.rows() > 0 && hist_rows() >= max_history_) log_.evict_rows(1);
             ring_.scroll_up_one(keep, blank);
+            if (keep) ++pushed_rows_;
         }
+        if (keep) push_epoch_ = history_epoch();
         // If the user is scrolled up reading history, KEEP THEIR VIEW ANCHORED
         // to the same content: each line pushed into scrollback would otherwise
         // slide what they're reading up by one row. Bump scroll_offset_ by the

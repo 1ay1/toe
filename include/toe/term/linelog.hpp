@@ -295,6 +295,17 @@ public:
                 pad = t > last_at && cell(ln, t - 1).width == 2;
             }
             if (edits_.empty() && t == ln.len && !pad) continue;
+            // A line ending in a wide glyph whose spacer is already there: the
+            // trim took the (blank) spacer and `pad` puts the same one back.
+            // The common case for agent output -- and it used to copy and
+            // compare the whole line, every line like it, on every resize.
+            if (edits_.empty() && pad && t + 1 == ln.len) {
+                const Cell &sp = cell(ln, t);
+                Cell want{};
+                want.pen = cell(ln, t - 1).pen;
+                want.width = 0;
+                if (sp == want) continue;
+            }
             std::vector<Cell> next;
             next.reserve(t + 1);
             std::size_t e = 0;

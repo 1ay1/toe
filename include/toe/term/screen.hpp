@@ -449,6 +449,20 @@ public:
     [[nodiscard]] std::uint64_t history_epoch() const noexcept {
         return (ring_.history_seq() + (on_alt_ ? 0 : log_.seq()) * 0x100000000ull) * 2 + (on_alt_ ? 1 : 0);
     }
+    /// Rows ever scrolled off the top of the primary screen into history
+    /// (monotonic; never reset). Between two reads with the same history
+    /// size and width, history moved by exactly this many rows -- what an
+    /// overview of a FULL history (a minimap) needs to know that a new line
+    /// only slid it, without re-reading every row.
+    [[nodiscard]] std::uint64_t pushed_rows() const noexcept { return pushed_rows_; }
+    /// Changes to history OTHER than rows pushed in at the bottom (and the
+    /// oldest falling out): a resize, a clear, an edit, a screen switch.
+    /// While it holds still, history only slid by pushed_rows() -- a cache
+    /// over it may shift instead of rebuilding. Never misses a rewrite: any
+    /// epoch change since the last push counts at once.
+    [[nodiscard]] std::uint64_t history_rewrites() const noexcept {
+        return rewrites_ + (history_epoch() != push_epoch_ ? 1u : 0u);
+    }
 
 private:
     // --- bounds-checked cell access (the only raw indexing in the class) ---
@@ -819,6 +833,9 @@ private:
     bool any_line_attr_ = false; // fast-skip flag: any non-normal line_attr_?
     std::int32_t scroll_offset_{0};                 // rows scrolled into history
     std::size_t max_history_{10000};                // ring-buffer cap
+    std::uint64_t pushed_rows_{0};                  // see pushed_rows()
+    std::uint64_t rewrites_{0};                     // see history_rewrites()
+    std::uint64_t push_epoch_{~std::uint64_t{0}};   // history_epoch() right after the last push
     std::vector<ScrollMark> scroll_marks_{};        // command minimap segments
     std::int64_t rail_hover_row_{-1};               // rail hover row (-1 = none)
     std::int64_t focused_start_{-1}, focused_end_{-1}; // jumped-to block span
