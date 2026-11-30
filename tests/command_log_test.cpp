@@ -98,6 +98,12 @@ int main() {
     auto g0 = m2.commands.generation();
     feed(m2, ftcs('A'));
     ok(m2.commands.generation() > g0, "generation bumps on a mark");
+    {   // a scrollback trim shifts every block's rows: a cache keyed on
+        // generation must see it (hand caches commands() that way)
+        const auto g1 = m2.commands.generation();
+        m2.commands.on_history_trimmed(1);
+        ok(m2.commands.generation() > g1, "generation bumps when trimmed history moves the blocks");
+    }
 
     // --- DEC 2034 Semantic Block Query -------------------------------------
     auto writes = [](const Cmds &cs) {

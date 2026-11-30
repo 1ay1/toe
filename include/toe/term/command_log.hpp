@@ -177,6 +177,9 @@ public:
         while (!blocks_.empty() && blocks_.front().end_row >= 0 &&
                blocks_.front().end_row <= 0)
             blocks_.pop_front();
+        // every block's rows moved: a host caching blocks by generation
+        // (hand's Term::commands) would otherwise keep the old rows
+        ++generation_;
     }
 
     // Bumped on every mark; lets a host/agent cheaply poll "did blocks change?".
