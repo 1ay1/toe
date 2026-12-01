@@ -1284,8 +1284,19 @@ void Screen::scroll_up(std::int32_t n) {
     }
 
     const bool full_screen = (scroll_top_ == 0 && scroll_bottom_ == size_.rows - 1);
+    // Every major terminal saves the lines scrolled off a region whose TOP
+    // margin is the first row, as it does for a full-screen scroll: xterm
+    // (xtermScroll, top_marg == 0), kitty (margin_top == 0), Alacritty
+    // ("only rotate history if the region starts at the top"), VTE, Ghostty,
+    // WezTerm, foot. It's how a status line pinned below a region keeps the
+    // scrollback above it intact. Done as the zero-copy full-screen scroll,
+    // then the rows below the region are put back where they were.
+    const bool top_anchored = scroll_top_ == 0 && scroll_bottom_ < size_.rows - 1 && !on_alt_;
+    std::vector<LineAttr> below_attr;
+    if (top_anchored && any_line_attr_ && static_cast<std::int32_t>(line_attr_.size()) == size_.rows)
+        below_attr.assign(line_attr_.begin() + scroll_bottom_ + 1, line_attr_.end());
 
-    if (full_screen) {
+    if (full_screen || top_anchored) {
         // THE zero-copy path. Each scrolled line's storage stays put in the
         // ring: the top visible row simply becomes the newest scrollback line
         // (primary buffer), or is recycled (alt screen), and the view slides
@@ -1321,6 +1332,17 @@ void Screen::scroll_up(std::int32_t n) {
                     line_attr_[static_cast<std::size_t>(r + n)];
             for (std::int32_t r = std::max(0, size_.rows - n); r < size_.rows; ++r)
                 line_attr_[static_cast<std::size_t>(r)] = LineAttr::normal;
+        }
+        if (top_anchored) {
+            // The full-screen scroll moved the rows below the region up by n
+            // and opened blanks at the very bottom: rotate that tail back down
+            // so the blanks land at the region's bottom instead.
+            ring_.rotate_view_down(scroll_bottom_ - n + 1, size_.rows - 1, n);
+            if (!below_attr.empty()) {
+                std::copy(below_attr.begin(), below_attr.end(), line_attr_.begin() + scroll_bottom_ + 1);
+                for (std::int32_t r = scroll_bottom_ - n + 1; r <= scroll_bottom_; ++r)
+                    line_attr_[static_cast<std::size_t>(r)] = LineAttr::normal;
+            }
         }
         stamp_all();
         touch();
@@ -2719,6 +2741,45 @@ void Screen::csi(const vt::CsiDispatch &d) {
             if (st != cursor_style_) {
                 cursor_style_ = st;
                 touch();
+            }
+        }
+        break;
+    case 'w':
+        if (d.intermediates == "$" && !d.private_marker && decscl_level_ >= 3) {
+            // DECRQPSR (xterm CASE_DECRQPSR): 1 = DECCIR cursor information,
+            // 2 = DECTABSR tab stops. Byte-exact with xterm's unparseseq.
+            const int ps = param_raw(p, 0, 0);
+            if (ps == 1) {
+                const Attr a = pen_.attr;
+                const auto ch = [](int bits) { return static_cast<char>(0x40 | bits); };
+                std::string r = "\x1bP1$u";
+                r += std::to_string(cursor_.row.get() + 1) + ';' + std::to_string(cursor_.col.get() + 1) + ";1";
+                r += ';';
+                r += ch((has(a, Attr::Reverse) ? 8 : 0) | (has(a, Attr::Blink) ? 4 : 0) |
+                        (has(a, Attr::Underline) ? 2 : 0) | (has(a, Attr::Bold) ? 1 : 0));
+                r += ';';
+                r += ch(protect_kind_ == Protect::dec ? 1 : 0);
+                r += ';';
+                r += ch((wrap_pending_ ? 8 : 0) | (origin_mode_ ? 1 : 0));
+                r += ';';
+                r += charset_use_g1_ ? "1;2" : "0;2"; // GL, GR (xterm's GR is G2)
+                r += ';';
+                r += ch(0); // no 96-character sets
+                r += ';';
+                r += charset_g0_ == Charset::DecGraphics ? '0' : 'B';
+                r += charset_g1_ == Charset::DecGraphics ? '0' : 'B';
+                r += "BB"; // G2, G3: ASCII (not designable in toe)
+                reply(r + "\x1b\\");
+            } else if (ps == 2) {
+                std::string r = "\x1bP2$u";
+                bool first = true;
+                for (std::int32_t c = 0; c < size_.cols && c < static_cast<std::int32_t>(tab_stops_.size()); ++c) {
+                    if (!tab_stops_[static_cast<std::size_t>(c)]) continue;
+                    if (!first) r += '/';
+                    r += std::to_string(c + 1);
+                    first = false;
+                }
+                reply(r + "\x1b\\");
             }
         }
         break;

@@ -13,6 +13,7 @@
 #include "toe/term/update.hpp"
 
 #include <cstdio>
+#include <variant>
 #include <string>
 #include <string_view>
 
@@ -279,6 +280,41 @@ int main() {
         (void)term::feed_output(m, "\033[?69h\033[3;6s\033[1;3HWXYZ\033[1;6H\0339");
         expect(m.screen.row(Row{0})[2].cp == U'X' && m.screen.row(Row{0})[5].cp == U' ',
                "DECFI at the right margin shifts the margin columns left");
+    }
+
+    // A region anchored at the top row saves what scrolls off it to history
+    // (xterm/kitty/Alacritty/VTE/Ghostty/WezTerm/foot); the rows below the
+    // region stay put.
+    {
+        term::Model m{term::Config{}, Extent{10, 5}};
+        (void)term::feed_output(m, "\033[5;1HBAR\033[1;4r\033[4;1H");
+        for (int i = 0; i < 8; ++i) (void)term::feed_output(m, "\r\nl" + std::to_string(i));
+        const auto &s = m.screen;
+        const auto text = [&](std::int64_t a) {
+            std::string t;
+            for (const auto &c : s.abs_row_cells(a)) t += static_cast<char>(c.cp);
+            while (!t.empty() && t.back() == ' ') t.pop_back();
+            return t;
+        };
+        expect(s.history_rows() == 8, "top-anchored region scrolls go to history");
+        expect(text(s.total_rows() - 1) == "BAR", "the row below the region stays put");
+        expect(text(s.total_rows() - 2) == "l7" && text(s.total_rows() - 5) == "l4",
+               "the region shows the newest lines");
+        expect(text(s.total_rows() - 6) == "l3", "and the older ones are in history, in order");
+        // A region NOT anchored at the top keeps no history (all terminals).
+        term::Model n{term::Config{}, Extent{10, 5}};
+        (void)term::feed_output(n, "\033[2;4r\033[4;1H");
+        for (int i = 0; i < 5; ++i) (void)term::feed_output(n, "\r\nx");
+        expect(n.screen.history_rows() == 0, "a region below the top row saves nothing");
+    }
+    // DECRQPSR: DECCIR and DECTABSR, byte-exact with xterm.
+    {
+        term::Model m{term::Config{}, Extent{20, 5}};
+        std::string out;
+        for (auto &c : term::feed_output(m, "\033[3;7H\033[1;4m\033(0\033[1$w\033[2$w"))
+            if (auto *w = std::get_if<WriteChild>(&c)) out += w->bytes;
+        expect(out == "\033P1$u3;7;1;C;@;@;0;2;@;0BBB\033\\\033P2$u1/9/17\033\\",
+               "DECCIR + DECTABSR replies");
     }
 
     std::printf(failures ? "region: %d FAILURES\n" : "region: PASS\n", failures);
