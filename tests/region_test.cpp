@@ -159,7 +159,9 @@ int main() {
         term::Model m{cfg, Extent{6, 4}};
         (void)term::feed_output(m, "\033[1;1Haaaaaa\033[2;1Haaaaaa"
                                    "\033[3;1Haaaaaa\033[4;1Haaaaaa");
-        (void)term::feed_output(m, "\033[2;2;3;4;1$r");
+        // DECSACE 2: the exact rectangle (the default, 0/1, is the character
+        // stream from the top-left to the bottom-right corner, per DEC).
+        (void)term::feed_output(m, "\033[2*x\033[2;2;3;4;1$r");
         auto bold_at = [&m](std::int32_t r, std::int32_t c) {
             return has(m.screen.row(Row{r})[static_cast<std::size_t>(c)].pen.attr,
                        term::Attr::Bold);
@@ -208,12 +210,18 @@ int main() {
         term::Config cfg;
         term::Model m{cfg, Extent{8, 3}};
         // Margins cols 3-6 (0-based 2-5).
+        // From LEFT of the left margin, a write still wraps at the right
+        // margin onto the left one (xterm dotext/WrapLine, esctest
+        // test_DECSET_DECLRMM); from PAST the right margin it runs to the edge.
         (void)term::feed_output(m, "\033[?69h\033[3;6s");
         (void)term::feed_output(m, "\033[1;1HABCDEFGH");
         std::string row0;
         for (const term::Cell &c : m.screen.row(Row{0})) row0 += static_cast<char>(c.cp);
-        expect(row0 == "ABCDEFGH",
-               "a write starting outside the margins is not clipped by them");
+        expect(row0 == "ABCDEF  " && m.screen.row(Row{1})[2].cp == U'G',
+               "a write from left of the left margin wraps at the right margin");
+        (void)term::feed_output(m, "\033[3;7HXYZ");
+        expect(m.screen.row(Row{2})[6].cp == U'X' && m.screen.row(Row{2})[7].cp == U'Y',
+               "a write from past the right margin runs to the screen edge");
     }
     {
         term::Config cfg;
@@ -227,8 +235,8 @@ int main() {
     {
         term::Config cfg;
         term::Model m{cfg, Extent{8, 3}};
-        (void)term::feed_output(m, "\033[?69h\033[3;6s");
         (void)term::feed_output(m, "\033[1;1HABCDEFGH\033[2;1Habcdefgh\033[3;1HIJKLMNOP");
+        (void)term::feed_output(m, "\033[?69h\033[3;6s");
         (void)term::feed_output(m, "\033[2;3H\033[1L"); // IL inside the margins
         auto at = [&m](std::int32_t r, std::int32_t c) {
             return m.screen.row(Row{r})[static_cast<std::size_t>(c)].cp;
@@ -245,8 +253,8 @@ int main() {
     {
         term::Config cfg;
         term::Model m{cfg, Extent{8, 3}};
-        (void)term::feed_output(m, "\033[?69h\033[3;6s");
         (void)term::feed_output(m, "\033[1;1HABCDEFGH\033[2;1Habcdefgh\033[3;1HIJKLMNOP");
+        (void)term::feed_output(m, "\033[?69h\033[3;6s");
         (void)term::feed_output(m, "\033[2;3H\033[1M"); // DL inside the margins
         auto at = [&m](std::int32_t r, std::int32_t c) {
             return m.screen.row(Row{r})[static_cast<std::size_t>(c)].cp;

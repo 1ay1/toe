@@ -28,7 +28,9 @@ inline void emit_control(Sink &sink, std::uint8_t b) {
 inline void Parser::clear_csi() noexcept {
     params_.clear();
     param_sub_.clear();
+    param_omit_ = 0;
     param_started_ = false;
+    param_digits_ = false;
     intermediates_.clear();
     marker_ = 0;
     private_marker_ = false;
@@ -41,7 +43,9 @@ void Parser::csi_dispatch(std::uint8_t final, Sink &sink) {
         params_.push_back(0);
         param_sub_.push_back(0);
     }
+    if (!params_.empty() && !param_digits_ && params_.size() <= 32) param_omit_ |= 1u << (params_.size() - 1);
     CsiDispatch d;
+    d.omitted = param_omit_;
     d.params = std::span<const int>{params_};
     d.sub = std::span<const std::uint8_t>{param_sub_};
     d.intermediates = intermediates_;
@@ -73,6 +77,12 @@ void Parser::ground_byte(std::uint8_t b, Sink &sink) {
             }
             utf8_cp_ = (utf8_cp_ << 6) | (b & 0x3F);
             if (--utf8_remaining_ == 0) {
+                // U+0080..U+009F are the C1 controls. xterm in UTF-8 mode
+                // ignores them when they arrive as text (never printed,
+                // never acted on): a program can't smuggle CSI/OSC past a
+                // filter as a 2-byte UTF-8 sequence. Only 2-byte sequences
+                // can encode them, so 3/4-byte text (CJK, emoji) skips this.
+                if (utf8_need_ == 1 && utf8_cp_ < 0xA0) [[unlikely]] return;
                 sink(Action{Print{utf8_cp_}});
             }
             return;
@@ -115,7 +125,7 @@ void Parser::step(std::uint8_t b, Sink &sink) {
     // strings are terminated BY ESC (as part of ST, ESC \), so they handle it
     // themselves rather than aborting.
     if (b == 0x1B && state_ != State::OscString && state_ != State::DcsPassthrough &&
-        state_ != State::DcsIgnore && state_ != State::ApcString) {
+        state_ != State::DcsIgnore && state_ != State::ApcString && state_ != State::SosPmString) {
         state_ = State::Escape;
         return;
     }
@@ -146,6 +156,9 @@ void Parser::step(std::uint8_t b, Sink &sink) {
             apc_.clear();
             apc_saw_esc_ = false;
             state_ = State::ApcString;
+        } else if (b == 'X' || b == '^') { // SOS / PM: a string nobody acts on
+            apc_saw_esc_ = false;
+            state_ = State::SosPmString;
         } else if (b >= 0x20 && b <= 0x2F) { // intermediate
             intermediates_.push_back(static_cast<char>(b));
             state_ = State::EscapeIntermediate;
@@ -198,6 +211,7 @@ void Parser::step(std::uint8_t b, Sink &sink) {
                 param_sub_.push_back(0);
                 param_started_ = true;
             }
+            param_digits_ = true;
             // Clamp instead of overflowing: a child can send arbitrarily many
             // digits, and signed overflow is UB. xterm caps parameters too, and
             // every consumer already clamps to the screen, so a saturated value
@@ -213,6 +227,8 @@ void Parser::step(std::uint8_t b, Sink &sink) {
                 params_.push_back(0);
                 param_sub_.push_back(0);
             }
+            if (!param_digits_ && params_.size() <= 32) param_omit_ |= 1u << (params_.size() - 1);
+            param_digits_ = false;
             params_.push_back(0);
             param_sub_.push_back(sub);
             param_started_ = true; // the freshly-opened slot counts as started
@@ -247,21 +263,24 @@ void Parser::step(std::uint8_t b, Sink &sink) {
         break;
 
     case State::OscString:
-        // Terminated by BEL (0x07) or ST (ESC \ — 0x1B 0x5C, handled below).
+        // Terminated by BEL (0x07) or ST (ESC \). Replies echo the terminator
+        // the request used (xterm does), so it's recorded with the dispatch.
         if (b == 0x07) {
-            sink(Action{OscDispatch{osc_}});
+            sink(Action{OscDispatch{osc_, true}});
             state_ = State::Ground;
         } else if (b == 0x1B) {
-            // Peek for ST: stash and wait. Simplest correct approach: treat a
-            // lone ESC as end-of-OSC start; the next '\' completes it. We set
-            // a tiny sub-state via marker_.
             marker_ = 1; // "saw ESC in OSC"
         } else if (marker_ == 1) {
-            if (b == '\\') {
-                sink(Action{OscDispatch{osc_}});
-            }
             marker_ = 0;
-            state_ = State::Ground;
+            if (b == '\\') {
+                sink(Action{OscDispatch{osc_, false}});
+                state_ = State::Ground;
+            } else {
+                // ESC + anything else: the string is abandoned and the ESC
+                // starts a new sequence (ECMA-48 5.6, xterm).
+                state_ = State::Escape;
+                step(b, sink);
+            }
         } else if (b >= 0x20) {
             osc_.push_back(static_cast<char>(b));
         }
@@ -334,6 +353,23 @@ void Parser::step(std::uint8_t b, Sink &sink) {
             apc_.push_back(static_cast<char>(b));
         }
         break;
+
+    case State::SosPmString:
+        // ESC X / ESC ^ ... ST: consumed and discarded (ECMA-48 8.3.128/8.3.94).
+        if (apc_saw_esc_) {
+            apc_saw_esc_ = false;
+            if (b == '\\') {
+                state_ = State::Ground;
+            } else { // ESC + other: the string is abandoned, the ESC starts anew
+                state_ = State::Escape;
+                step(b, sink);
+            }
+        } else if (b == 0x1B) {
+            apc_saw_esc_ = true;
+        } else if (b == 0x9C) {
+            state_ = State::Ground;
+        }
+        break;
     }
 }
 
@@ -347,17 +383,20 @@ const std::uint8_t *Parser::csi_fast(const std::uint8_t *p, const std::uint8_t *
     else if (*q == ':') return nullptr;   // ':' straight after CSI: the sequence is ignored (state machine)
     params_.clear();
     param_sub_.clear();
-    bool started = false;
+    param_omit_ = 0;
+    bool started = false, digits = false;
     int cur = 0;
     std::uint8_t sub = 0;
     for (; q < end; ++q) {
         const std::uint8_t b = *q;
         if (b >= '0' && b <= '9') {
             if (cur < kParamMax) cur = cur * 10 + (b - '0');
-            started = true;
+            started = digits = true;
         } else if (b == ';' || b == ':') {
             params_.push_back(cur);
             param_sub_.push_back(sub);
+            if (!digits && params_.size() <= 32) param_omit_ |= 1u << (params_.size() - 1);
+            digits = false;
             sub = b == ':' ? 1 : 0;
             cur = 0;
             started = true;
@@ -365,11 +404,13 @@ const std::uint8_t *Parser::csi_fast(const std::uint8_t *p, const std::uint8_t *
             if (started) {
                 params_.push_back(cur);
                 param_sub_.push_back(sub);
+                if (!digits && params_.size() <= 32) param_omit_ |= 1u << (params_.size() - 1);
             }
             intermediates_.clear();
             CsiDispatch d;
             d.params = std::span<const int>{params_};
             d.sub = std::span<const std::uint8_t>{param_sub_};
+            d.omitted = param_omit_;
             d.intermediates = intermediates_;
             d.final = static_cast<char>(b);
             d.private_marker = marker != 0;

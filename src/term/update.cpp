@@ -6,6 +6,7 @@
 #include "toe/term/update.hpp"
 
 #include "toe/term/palette.hpp"
+#include "toe/term/xcolor.hpp"
 
 #include <cstdio>
 #include <optional>
@@ -47,64 +48,144 @@ std::int64_t cursor_abs_row(const Model &m) {
     return static_cast<std::int64_t>(m.screen.history_rows()) + m.screen.cursor().row.get();
 }
 
-// OSC 10/11 (default fg/bg colour) query reply: OSC N ; rgb:RR/GG/BB ST, with
-// each channel doubled to the 16-bit form apps expect.
-Cmd colour_reply(int osc, Rgb c) {
-    char rep[64];
-    std::snprintf(rep, sizeof rep, "\x1b]%d;rgb:%02x%02x/%02x%02x/%02x%02x\x1b\\", osc, c.r, c.r,
-                  c.g, c.g, c.b, c.b);
-    return WriteChild{rep};
+
+// Parse an X11 colour spec into Rgb: exactly the forms xterm accepts, via
+// the Xlib port (names, #hex, rgb:, rgbi:, CIE spaces, TekHVC).
+std::optional<Rgb> parse_color_spec(std::string_view s) {
+    auto c = parse_x_color(s);
+    if (!c) return std::nullopt;
+    return Rgb{static_cast<std::uint8_t>(c->r >> 8), static_cast<std::uint8_t>(c->g >> 8),
+               static_cast<std::uint8_t>(c->b >> 8)};
 }
 
-// Parse an X11 colour spec into Rgb. Accepts the two forms terminals use:
-//   rgb:RR/GG/BB      (1-4 hex digits per channel, scaled to 8-bit)
-//   #RGB / #RRGGBB    (X11 short/long hash form)
-// Returns nullopt on anything unrecognized (e.g. a named colour we don't know).
-std::optional<Rgb> parse_color_spec(std::string_view s) {
-    auto scale = [](std::string_view h) -> std::optional<int> {
-        if (h.empty() || h.size() > 4) return std::nullopt;
-        int v = 0;
-        for (char c : h) {
-            int d;
-            if (c >= '0' && c <= '9') d = c - '0';
-            else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
-            else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
-            else return std::nullopt;
-            v = v * 16 + d;
+// "rgb:RRRR/GGGG/BBBB" for an 8-bit colour, as xterm reports it.
+std::string rgb_report(Rgb c) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "rgb:%02x%02x/%02x%02x/%02x%02x", c.r, c.r, c.g, c.g, c.b, c.b);
+    return buf;
+}
+
+bool parse_uint(std::string_view s, int &out) {
+    if (s.empty() || s.size() > 6) return false;
+    int v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (c - '0');
+    }
+    out = v;
+    return true;
+}
+
+// The xterm colour OSCs (misc.c do_osc / ChangeAnsiColorRequest /
+// ChangeColorsRequest / Reset*). Returns false when `d` isn't one of them.
+//   4 ; c ; spec ...   palette (c >= 256: special colour c-256)
+//   5 ; c ; spec ...   special colour c (0 bold 1 underline 2 blink 3 reverse 4 italic)
+//   10..19 ; spec ...  dynamic colours; extra specs chain to the next number
+//   104 [; c ...]      reset palette; 105 [; c ...] reset specials
+//   110..119           reset that dynamic colour
+bool handle_color_osc(Model &m, std::string_view d, Cmds &out, bool bel) {
+    const auto semi = d.find(';');
+    int code = 0;
+    if (!parse_uint(d.substr(0, semi), code)) return false;
+    std::string_view rest = semi == std::string_view::npos ? std::string_view{} : d.substr(semi + 1);
+    const char *end = bel ? "\a" : "\x1b\\";
+    using T = term::Screen::ColorEdit::Target;
+    const auto &pal = m.screen.palette();
+    constexpr int kAnsi = 256;
+
+    // "c;spec;c;spec..." pairs. Stops at the first error, like xterm.
+    const auto pairs = [&](int base_osc) {
+        std::string reply;
+        while (!rest.empty()) {
+            const auto s1 = rest.find(';');
+            if (s1 == std::string_view::npos) break;
+            int c;
+            if (!parse_uint(rest.substr(0, s1), c)) break;
+            rest.remove_prefix(s1 + 1);
+            const auto s2 = rest.find(';');
+            const std::string_view spec = rest.substr(0, s2);
+            rest = s2 == std::string_view::npos ? std::string_view{} : rest.substr(s2 + 1);
+            // OSC 4 indices 256..260 are the specials; OSC 5 indices are 0-based.
+            const int special = base_osc == 5 ? c : c - kAnsi;
+            const bool is_special = base_osc == 5 || c >= kAnsi;
+            if (is_special && (special < 0 || special >= Palette::kSpecials)) break;
+            if (!is_special && c >= kAnsi) break;
+            if (spec == "?") {
+                const Rgb col = is_special ? pal.special(special) : pal.by_index(static_cast<std::uint8_t>(c));
+                reply += "\x1b]" + std::to_string(base_osc) + ';' + std::to_string(c) + ';' + rgb_report(col) + end;
+            } else if (auto rgb = parse_color_spec(spec)) {
+                if (is_special) m.screen.edit_color({T::special, static_cast<std::uint8_t>(special), false, *rgb});
+                else m.screen.edit_color({T::index, static_cast<std::uint8_t>(c), false, *rgb});
+            } else {
+                break; // a bad spec ends the list
+            }
         }
-        // Scale an N-nibble value to 8 bits: 0xF->0xFF, 0xFFFF->0xFF, etc.
-        const int bits = static_cast<int>(h.size()) * 4;
-        return (v * 255) / ((1 << bits) - 1);
+        if (!reply.empty()) out.emplace_back(WriteChild{std::move(reply)});
     };
 
-    if (s.starts_with("rgb:")) {
-        s.remove_prefix(4);
-        const auto a = s.find('/');
-        if (a == std::string_view::npos) return std::nullopt;
-        const auto b = s.find('/', a + 1);
-        if (b == std::string_view::npos) return std::nullopt;
-        auto r = scale(s.substr(0, a));
-        auto g = scale(s.substr(a + 1, b - a - 1));
-        auto bl = scale(s.substr(b + 1));
-        if (!r || !g || !bl) return std::nullopt;
-        return Rgb{static_cast<std::uint8_t>(*r), static_cast<std::uint8_t>(*g),
-                   static_cast<std::uint8_t>(*bl)};
-    }
-    if (s.starts_with("#")) {
-        s.remove_prefix(1);
-        if (s.size() == 3) {
-            auto r = scale(s.substr(0, 1)), g = scale(s.substr(1, 1)), b = scale(s.substr(2, 1));
-            if (r && g && b)
-                return Rgb{static_cast<std::uint8_t>(*r), static_cast<std::uint8_t>(*g),
-                           static_cast<std::uint8_t>(*b)};
-        } else if (s.size() == 6) {
-            auto r = scale(s.substr(0, 2)), g = scale(s.substr(2, 2)), b = scale(s.substr(4, 2));
-            if (r && g && b)
-                return Rgb{static_cast<std::uint8_t>(*r), static_cast<std::uint8_t>(*g),
-                           static_cast<std::uint8_t>(*b)};
+    // "104;c;c" / "105;c": reset listed (or all, when none).
+    const auto resets = [&](bool special) {
+        if (rest.empty()) {
+            if (special) {
+                for (int i = 0; i < Palette::kSpecials; ++i)
+                    m.screen.edit_color({T::special, static_cast<std::uint8_t>(i), true, {}});
+            } else {
+                m.screen.reset_all_palette();
+            }
+            return;
         }
+        while (!rest.empty()) {
+            const auto s1 = rest.find(';');
+            int c;
+            if (parse_uint(rest.substr(0, s1), c)) {
+                if (special && c < Palette::kSpecials) m.screen.edit_color({T::special, static_cast<std::uint8_t>(c), true, {}});
+                else if (!special && c < kAnsi) m.screen.edit_color({T::index, static_cast<std::uint8_t>(c), true, {}});
+                else if (!special && c < kAnsi + Palette::kSpecials)
+                    m.screen.edit_color({T::special, static_cast<std::uint8_t>(c - kAnsi), true, {}});
+            }
+            if (s1 == std::string_view::npos) break;
+            rest.remove_prefix(s1 + 1);
+        }
+    };
+
+    const auto dyn_target = [](int osc) -> std::pair<T, std::uint8_t> {
+        if (osc == 10) return {T::fg, 0};
+        if (osc == 11) return {T::bg, 0};
+        if (osc == 12) return {T::cursor, 0};
+        return {T::dynamic, static_cast<std::uint8_t>(osc)};
+    };
+
+    if (code == 4) {
+        pairs(4);
+    } else if (code == 5) {
+        pairs(5);
+    } else if (code >= 10 && code <= 19) {
+        // Each spec applies to the next dynamic colour in turn (xterm).
+        std::string reply;
+        for (int osc = code; osc <= 19 && !rest.empty(); ++osc) {
+            const auto s1 = rest.find(';');
+            const std::string_view spec = rest.substr(0, s1);
+            rest = s1 == std::string_view::npos ? std::string_view{} : rest.substr(s1 + 1);
+            if (spec.empty()) continue;
+            if (spec == "?") {
+                reply += "\x1b]" + std::to_string(osc) + ';' + rgb_report(pal.dynamic(osc)) + end;
+            } else if (auto rgb = parse_color_spec(spec)) {
+                const auto [t, i] = dyn_target(osc);
+                m.screen.edit_color({t, i, false, *rgb});
+            }
+        }
+        if (!reply.empty()) out.emplace_back(WriteChild{std::move(reply)});
+    } else if (code == 104) {
+        resets(false);
+    } else if (code == 105) {
+        resets(true);
+    } else if (code >= 110 && code <= 119) {
+        const auto [t, i] = dyn_target(code - 100);
+        m.screen.edit_color({t, i, true, {}});
+    } else {
+        return false;
     }
-    return std::nullopt;
+    return true;
 }
 
 // Base64 decode for OSC 52 clipboard set. Invalid characters are skipped.
@@ -133,98 +214,73 @@ std::string decode_base64(std::string_view in) {
     return out;
 }
 
+// Base64 decode for OSC 52 clipboard set. Invalid characters are skipped.
+std::string decode_base64(std::string_view in);
+
+std::string encode_base64(std::string_view in) {
+    static constexpr char k[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    std::size_t i = 0;
+    for (; i + 2 < in.size(); i += 3) {
+        const unsigned v = (static_cast<unsigned char>(in[i]) << 16) | (static_cast<unsigned char>(in[i + 1]) << 8) |
+                           static_cast<unsigned char>(in[i + 2]);
+        out += k[v >> 18]; out += k[(v >> 12) & 63]; out += k[(v >> 6) & 63]; out += k[v & 63];
+    }
+    if (i + 1 == in.size()) {
+        const unsigned v = static_cast<unsigned char>(in[i]) << 16;
+        out += k[v >> 18]; out += k[(v >> 12) & 63]; out += "==";
+    } else if (i + 2 == in.size()) {
+        const unsigned v = (static_cast<unsigned char>(in[i]) << 16) | (static_cast<unsigned char>(in[i + 1]) << 8);
+        out += k[v >> 18]; out += k[(v >> 12) & 63]; out += k[(v >> 6) & 63]; out += '=';
+    }
+    return out;
+}
+
 // Handle one OSC string, appending any effects. OSC is handled here (not in
 // Screen) because colour replies need the Model's configured palette.
-void handle_osc(Model &m, std::string_view d, Cmds &out, std::int64_t now_ms) {
-    if (d.size() > 2 && (d.starts_with("0;") || d.starts_with("2;"))) {
-        m.title = std::string{d.substr(2)};
-        out.emplace_back(SetTitle{m.title});
+void handle_osc(Model &m, std::string_view d, Cmds &out, std::int64_t now_ms, bool bel) {
+    if (d.size() >= 2 && (d.starts_with("0;") || d.starts_with("1;") || d.starts_with("2;"))) {
+        // OSC 0: icon + window title; OSC 1: icon; OSC 2: window.
+        std::string t = m.screen.title_from_osc(d.substr(2));
+        if (d[0] != '2') m.screen.set_icon_title(t);
+        if (d[0] != '1') {
+            m.title = t;
+            m.screen.set_window_title(t);
+            out.emplace_back(SetTitle{std::move(t)});
+        }
     } else if (d.starts_with("52;")) {
+        // OSC 52 ; targets ; base64 | ?  (xterm ManipulateSelectionData).
+        // Targets: s p q c 0-7, default "s0". A set is reported to the host
+        // (SetClipboard) and remembered per target, so a query answers with
+        // what the program itself stored. Hosts that want to expose the real
+        // system clipboard can answer queries themselves instead
+        // (Config::answer_clipboard_queries = false).
         const auto semi = d.find(';', 3);
         if (semi != std::string_view::npos) {
+            std::string targets;
+            for (char c : d.substr(3, semi - 3))
+                if (std::string_view("spqc01234567").find(c) != std::string_view::npos &&
+                    targets.find(c) == std::string::npos)
+                    targets += c;
+            if (targets.empty()) targets = "s0";
             const std::string_view b64 = d.substr(semi + 1);
-            if (b64 != "?") {
-                out.emplace_back(SetClipboard{decode_base64(b64)});
-            }
-        }
-    } else if (d.starts_with("11;?")) {
-        // Report the colour actually in effect, not the configured default:
-        // an app that sets a colour and reads it back must see its own write.
-        out.emplace_back(colour_reply(11, m.screen.palette().default_bg()));
-    } else if (d.starts_with("10;?")) {
-        out.emplace_back(colour_reply(10, m.screen.palette().default_fg()));
-    } else if (d.starts_with("4;")) {
-        // OSC 4 ; index ; spec [ ; index ; spec ]...  set palette colour(s).
-        // A spec of '?' queries: reply OSC 4 ; index ; rgb:.. ST.
-        std::string_view rest = d.substr(2);
-        while (!rest.empty()) {
-            const auto semi = rest.find(';');
-            if (semi == std::string_view::npos) break;
-            const std::string_view idx_s = rest.substr(0, semi);
-            rest.remove_prefix(semi + 1);
-            const auto next = rest.find(';');
-            const std::string_view spec = rest.substr(0, next);
-            int idx = 0;
-            bool idx_ok = !idx_s.empty();
-            for (char c : idx_s) { if (c < '0' || c > '9') { idx_ok = false; break; } push_digit(idx, c); }
-            if (idx_ok && idx >= 0 && idx < 256) {
-                if (spec == "?") {
-                    // Report the slot's CURRENT value. Answering from the
-                    // built-in defaults meant an app that set a slot and then
-                    // queried it saw its own write vanish.
-                    const Rgb c =
-                        m.screen.palette().by_index(static_cast<std::uint8_t>(idx));
-                    char rep[64];
-                    std::snprintf(rep, sizeof rep,
-                                  "\x1b]4;%d;rgb:%02x%02x/%02x%02x/%02x%02x\x1b\\", idx, c.r,
-                                  c.r, c.g, c.g, c.b, c.b);
-                    out.emplace_back(WriteChild{rep});
-                } else if (auto rgb = parse_color_spec(spec)) {
-                    m.screen.edit_color({term::Screen::ColorEdit::Target::index,
-                                         static_cast<std::uint8_t>(idx), false, *rgb});
+            if (b64 == "?") {
+                if (m.cfg.answer_clipboard_queries) {
+                    std::string value;
+                    for (char t : targets)
+                        if (auto it = m.selections.find(t); it != m.selections.end()) { value = encode_base64(it->second); break; }
+                    out.emplace_back(WriteChild{"\x1b]52;" + targets + ';' + value + (bel ? "\a" : "\x1b\\")});
                 }
-            }
-            if (next == std::string_view::npos) break;
-            rest.remove_prefix(next + 1);
-        }
-    } else if (d.starts_with("104")) {
-        // OSC 104 [ ; index ]...  reset palette colour(s); no params = reset all.
-        std::string_view rest = d.substr(3);
-        if (rest.empty() || rest == ";") {
-            m.screen.reset_all_palette();
-        } else {
-            if (rest.starts_with(";")) rest.remove_prefix(1);
-            while (!rest.empty()) {
-                const auto semi = rest.find(';');
-                const std::string_view idx_s = rest.substr(0, semi);
-                int idx = 0; bool ok = !idx_s.empty();
-                for (char c : idx_s) { if (c < '0' || c > '9') { ok = false; break; } push_digit(idx, c); }
-                if (ok && idx >= 0 && idx < 256)
-                    m.screen.edit_color({term::Screen::ColorEdit::Target::index,
-                                         static_cast<std::uint8_t>(idx), true, {}});
-                if (semi == std::string_view::npos) break;
-                rest.remove_prefix(semi + 1);
+            } else {
+                // Decoded leniently (non-base64 bytes skipped, as xterm's
+                // AppendToSelectionBuffer does); a query re-encodes.
+                std::string text = decode_base64(b64);
+                for (char t : targets) m.selections[t] = text;
+                out.emplace_back(SetClipboard{std::move(text)});
             }
         }
-    } else if (d.starts_with("10;")) {
-        if (auto rgb = parse_color_spec(d.substr(3)))
-            m.screen.edit_color({term::Screen::ColorEdit::Target::fg, 0, false, *rgb});
-    } else if (d.starts_with("11;")) {
-        if (auto rgb = parse_color_spec(d.substr(3)))
-            m.screen.edit_color({term::Screen::ColorEdit::Target::bg, 0, false, *rgb});
-    } else if (d.starts_with("12;")) {
-        const std::string_view spec = d.substr(3);
-        if (spec == "?") {
-            out.emplace_back(colour_reply(12, m.screen.palette().cursor_color()));
-        } else if (auto rgb = parse_color_spec(spec)) {
-            m.screen.edit_color({term::Screen::ColorEdit::Target::cursor, 0, false, *rgb});
-        }
-    } else if (d == "110" || d.starts_with("110;")) {
-        m.screen.edit_color({term::Screen::ColorEdit::Target::fg, 0, true, {}});
-    } else if (d == "111" || d.starts_with("111;")) {
-        m.screen.edit_color({term::Screen::ColorEdit::Target::bg, 0, true, {}});
-    } else if (d == "112" || d.starts_with("112;")) {
-        m.screen.edit_color({term::Screen::ColorEdit::Target::cursor, 0, true, {}});
+    } else if (handle_color_osc(m, d, out, bel)) {
+        // OSC 4/5/10..19/104/105/110..119 (xterm colour control)
     } else if (d.starts_with("7;")) {
         // OSC 7: report the child's working directory (a file:// URI). The host
         // reads m.working_dir to spawn new tabs/splits in the same place; the
@@ -373,12 +429,19 @@ Cmds feed_output(Model &m, std::string_view bytes, std::int64_t now_ms) {
         void control(std::uint8_t b) { m.screen.apply_control(b, out); }
         void operator()(const vt::Action &a) {
             if (const auto *osc = std::get_if<vt::OscDispatch>(&a)) {
-                handle_osc(m, osc->data, out, now_ms);
+                handle_osc(m, osc->data, out, now_ms, osc->bel);
             } else if (const auto *csi = std::get_if<vt::CsiDispatch>(&a);
                        csi && handle_sbquery_csi(m, *csi, out)) {
                 // DEC 2034 control/query consumed — don't hand it to the Screen.
             } else {
                 m.screen.apply(a, out); // Screen emits its own effects (replies, bell)
+                // A size the program asked for takes effect before the next
+                // byte, as in a real terminal: "resize; report size" in one
+                // write must report the new size.
+                if (auto req = m.screen.take_resize_request(); req && m.cfg.allow_resize_requests) {
+                    resize(m, *req);
+                    out.emplace_back(ResizePty{*req, true});
+                }
             }
         }
     };

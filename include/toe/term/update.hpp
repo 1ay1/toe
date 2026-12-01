@@ -16,6 +16,7 @@
 #ifndef TOE_TERM_UPDATE_HPP
 #define TOE_TERM_UPDATE_HPP
 
+#include <map>
 #include <string>
 #include <cstdint>
 
@@ -58,6 +59,15 @@ struct Config {
     // for randomness; a host that exposes 2034 to untrusted programs seeds
     // this from the OS once, when it makes the Model.
     std::uint64_t entropy = 0;
+    // OSC 52 "?" (read the selection back): answer from the selections the
+    // program itself set. A host that owns a real clipboard and wants to
+    // expose it (or refuse) turns this off and answers the query itself.
+    bool answer_clipboard_queries = true;
+    // Programs may ask the terminal to resize (XTWINOPS 4/8/9/10, DECSLPP,
+    // DECSNLS, DECSCPP, DECCOLM). A host that can't resize on request (a
+    // multiplexer, a tiled window) turns this off; the request is then
+    // ignored, as xterm does when allowWindowOps is false.
+    bool allow_resize_requests = true;
 };
 
 // Decode UTF-8 to codepoints, skipping malformed bytes rather than failing: a
@@ -73,6 +83,8 @@ struct Model {
     // OSC 7: the child's reported working directory, as a file:// URI or path.
     // Empty until the shell reports one. A host uses it to open new tabs there.
     std::string working_dir{};
+    // OSC 52 selections the program set, base64, by target (s p q c 0-7).
+    std::map<char, std::string> selections{};
     // OSC 133 shell integration: the semantic zone the cursor is currently in.
     // A host can use prompt marks to implement jump-to-previous-prompt, and the
     // command zone to time command duration.

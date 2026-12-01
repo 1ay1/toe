@@ -94,6 +94,16 @@ endif()
 
 add_subdirectory(src)
 
+# Conformance tooling: toe_term runs a program with toe as its terminal (for
+# esctest2, see tools/esctest.sh); toe_dump prints the grid for a byte stream.
+option(TOE_BUILD_TOOLS "Build toe_term and toe_dump" ${_toe_top})
+if(TOE_BUILD_TOOLS AND UNIX)
+  add_executable(toe_term tools/toe_term.cpp)
+  target_link_libraries(toe_term PRIVATE toe::toe util)
+  add_executable(toe_dump tools/toe_dump.cpp)
+  target_link_libraries(toe_dump PRIVATE toe::toe)
+endif()
+
 if(TOE_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)

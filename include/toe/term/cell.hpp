@@ -92,6 +92,11 @@ enum class Attr : std::uint16_t {
     Hidden = 1u << 6,
     Strike = 1u << 7,
     Overline = 1u << 8,
+    // Not visual: selective-erase protection. DecProtect (DECSCA 1) guards a
+    // cell against DECSED/DECSEL/DECSERA; IsoProtect (SPA..EPA) against the
+    // ordinary erases too. Kept in the attr word so Cell stays 24 bytes.
+    DecProtect = 1u << 14,
+    IsoProtect = 1u << 15,
 };
 
 [[nodiscard]] constexpr Attr operator|(Attr a, Attr b) noexcept {

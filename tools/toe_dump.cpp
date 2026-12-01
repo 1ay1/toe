@@ -13,20 +13,37 @@
 #include <cstdio>
 #include <iostream>
 #include <string>
+#include <variant>
 
 int main(int argc, char **argv) {
     int cols = argc > 1 ? std::atoi(argv[1]) : 80;
     int rows = argc > 2 ? std::atoi(argv[2]) : 24;
     bool want_cursor = false;
-    for (int i = 3; i < argc; ++i)
+    bool want_reply = false;
+    for (int i = 3; i < argc; ++i) {
         if (std::string(argv[i]) == "--cursor") want_cursor = true;
+        if (std::string(argv[i]) == "--reply") want_reply = true;
+    }
 
     std::string bytes{std::istreambuf_iterator<char>(std::cin),
                       std::istreambuf_iterator<char>()};
 
     toe::term::Config cfg;
     toe::term::Model m{cfg, toe::Extent{cols, rows}};
-    (void)toe::term::feed_output(m, bytes);
+    const auto cmds = toe::term::feed_output(m, bytes);
+    if (want_reply) {
+        // The replies toe sent to the application, escaped (ESC as \e).
+        for (const auto &c : cmds)
+            if (auto *w = std::get_if<toe::WriteChild>(&c)) {
+                for (char ch : w->bytes) {
+                    if (ch == 0x1b) std::fputs("\\e", stdout);
+                    else if (static_cast<unsigned char>(ch) < 0x20) std::printf("\\x%02x", ch);
+                    else std::putchar(ch);
+                }
+                std::putchar('\n');
+            }
+        return 0;
+    }
 
     // One line per visible row: the codepoints, with the trailing spacer of a
     // wide glyph dropped so the text lines up with a reference that stores one

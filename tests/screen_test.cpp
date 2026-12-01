@@ -462,9 +462,9 @@ int main() {
     // With TEA, replies are WriteChild Cmds we read straight off feed_replies.
     {
         term::Screen s{Extent{80, 24}};
-        expect(feed_replies(s, "\x1b[c") == "\x1b[?62;1;4;6;22c",
+        expect(feed_replies(s, "\x1b[c") == "\x1b[?65;1;4;6;9;15;22;17;18;21;28;52c",
                "DA1 primary device attributes reply");
-        expect(feed_replies(s, "\x1b[>c") == "\x1b[>1;95;0c",
+        expect(feed_replies(s, "\x1b[>c") == "\x1b[>64;400;0c",
                "DA2 secondary device attributes reply");
         expect(feed_replies(s, "\x1b[5n") == "\x1b[0n", "DSR status reply (terminal OK)");
         // CPR: move cursor to row 3 col 7 (1-based CUP), then request position.
@@ -936,7 +936,7 @@ int main() {
     {
         term::Screen s{Extent{20, 6}};
         feed(s, "\x1b[3 q"); // blinking underline -> Ps 3
-        expect(feed_replies(s, "\x1bP$qq\x1b\\") == "\x1bP1$r3 q\x1b\\",
+        expect(feed_replies(s, "\x1bP$q q\x1b\\") == "\x1bP1$r3 q\x1b\\",
                "DECRQSS q -> current DECSCUSR (3 q)");
 
         feed(s, "\x1b[2;5r"); // DECSTBM rows 2..5
@@ -1147,11 +1147,17 @@ int main() {
         // DECSTBM.
         expect(s.cursor().col.get() == 0 && s.cursor().row.get() == 0,
                "DECSLRM homes the cursor to the page origin");
-        // Writing from OUTSIDE the margins is not clipped by them: the margins
-        // bound the cursor only while it is within them (DEC STD 070).
+        // Writing from LEFT of the left margin still wraps at the right
+        // margin, onto the left margin (xterm dotext/WrapLine; esctest
+        // test_DECSET_DECLRMM). Only a cursor already PAST the right margin
+        // runs on to the screen edge.
         feed(s, "ABCDEFGHIJ");
-        expect(glyph_at(s, 0, 0) == U'A' && glyph_at(s, 0, 9) == U'J',
-               "a write starting left of the left margin is not clipped");
+        expect(glyph_at(s, 0, 0) == U'A' && glyph_at(s, 0, 6) == U'G' && glyph_at(s, 1, 2) == U'H',
+               "a write from left of the left margin wraps at the right margin");
+        term::Screen u{Extent{10, 4}};
+        feed(u, "\x1b[?69h\x1b[3;7s\x1b[1;9HXYZ");
+        expect(glyph_at(u, 0, 8) == U'X' && glyph_at(u, 0, 9) == U'Y' && glyph_at(u, 1, 2) == U'Z',
+               "a write from past the right margin runs to the screen edge");
         // Now start INSIDE the margins: it wraps at the right margin.
         term::Screen t{Extent{10, 4}};
         feed(t, "\x1b[?69h\x1b[3;7s");
@@ -1165,10 +1171,10 @@ int main() {
         // IL/DL with margins shift ONLY the margin columns; the cells outside
         // them must not move.
         term::Screen s{Extent{8, 3}};
-        feed(s, "\x1b[?69h\x1b[3;6s");          // margins cols 3..6 (0-based 2..5)
         feed(s, "\x1b[1;1HABCDEFGH");
         feed(s, "\x1b[2;1Habcdefgh");
         feed(s, "\x1b[3;1HIJKLMNOP");
+        feed(s, "\x1b[?69h\x1b[3;6s");          // margins cols 3..6 (0-based 2..5)
         feed(s, "\x1b[2;3H\x1b[1L");            // IL 1 inside the margins
         expect(glyph_at(s, 1, 0) == U'a' && glyph_at(s, 1, 1) == U'b',
                "IL leaves columns left of the left margin alone");
@@ -1183,10 +1189,10 @@ int main() {
     }
     {
         term::Screen s{Extent{8, 3}};
-        feed(s, "\x1b[?69h\x1b[3;6s");
         feed(s, "\x1b[1;1HABCDEFGH");
         feed(s, "\x1b[2;1Habcdefgh");
         feed(s, "\x1b[3;1HIJKLMNOP");
+        feed(s, "\x1b[?69h\x1b[3;6s");
         feed(s, "\x1b[2;3H\x1b[1M");            // DL 1 inside the margins
         expect(glyph_at(s, 1, 2) == U'K' && glyph_at(s, 1, 5) == U'N',
                "DL shifts the margin columns up");

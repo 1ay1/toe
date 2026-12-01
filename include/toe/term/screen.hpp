@@ -10,6 +10,7 @@
 #define TOE_TERM_SCREEN_HPP
 
 #include <cstdint>
+#include <set>
 #include <optional>
 #include <deque>
 #include <functional>
@@ -198,8 +199,8 @@ public:
     // each frame. `palette_epoch()` bumps on any change so the renderer knows
     // to re-pull cheaply. index<256 = a palette slot; the specials use tags.
     struct ColorEdit {
-        enum class Target : std::uint8_t { index, fg, bg, cursor, all } target{};
-        std::uint8_t index{0};        // valid when target==index
+        enum class Target : std::uint8_t { index, fg, bg, cursor, all, dynamic, special, everything } target{};
+        std::uint8_t index{0};        // index: palette slot; dynamic: OSC 13..19; special: 0..4
         bool reset{false};            // true => restore default (rgb ignored)
         Rgb rgb{};
     };
@@ -214,6 +215,8 @@ public:
     void set_default_palette_colors(Rgb fg, Rgb bg) noexcept {
         (void)palette_.set_default_fg(fg);
         (void)palette_.set_default_bg(bg);
+        configured_fg_ = fg;
+        configured_bg_ = bg;
     }
     [[nodiscard]] const std::vector<ColorEdit> &color_edits() const noexcept {
         return color_edits_;
@@ -232,26 +235,37 @@ public:
             else (void)palette_.set_index(e.index, e.rgb);
             break;
         case ColorEdit::Target::fg:
-            if (e.reset) (void)palette_.set_default_fg(Palette{}.default_fg());
+            if (e.reset) (void)palette_.set_default_fg(configured_fg_);
             else (void)palette_.set_default_fg(e.rgb);
             break;
         case ColorEdit::Target::bg:
-            if (e.reset) (void)palette_.set_default_bg(Palette{}.default_bg());
+            if (e.reset) (void)palette_.set_default_bg(configured_bg_);
             else (void)palette_.set_default_bg(e.rgb);
             break;
         case ColorEdit::Target::cursor:
             if (e.reset) (void)palette_.set_cursor_color(std::nullopt);
             else (void)palette_.set_cursor_color(e.rgb);
             break;
+        case ColorEdit::Target::dynamic: // OSC 13..19 (index = the OSC number)
+            (void)palette_.set_dynamic(e.index, e.reset ? std::nullopt : std::optional<Rgb>{e.rgb});
+            break;
+        case ColorEdit::Target::special: // OSC 5 slot (index 0..4)
+            (void)palette_.set_special(e.index, e.reset ? std::nullopt : std::optional<Rgb>{e.rgb});
+            break;
         case ColorEdit::Target::all: {
-            // Reset the 256 slots but keep the host's configured default fg/bg:
-            // those came from config, not from the app, so OSC 104 must not
-            // silently revert the user's theme to the built-in colours.
-            const Rgb fg = palette_.default_fg();
-            const Rgb bg = palette_.default_bg();
+            // OSC 104 with no index: the 256 palette slots only (xterm
+            // ResetAnsiColorRequest). fg/bg/cursor/specials are untouched.
+            const Palette fresh{};
+            for (int i = 0; i < 256; ++i)
+                (void)palette_.set_index(static_cast<std::uint8_t>(i), fresh.by_index(static_cast<std::uint8_t>(i)));
+            break;
+        }
+        case ColorEdit::Target::everything: {
+            // RIS: back to the starting palette, fg/bg the host's CONFIGURED
+            // colours (not the built-ins, not whatever the program set).
             palette_.reset();
-            (void)palette_.set_default_fg(fg);
-            (void)palette_.set_default_bg(bg);
+            (void)palette_.set_default_fg(configured_fg_);
+            (void)palette_.set_default_bg(configured_bg_);
             break;
         }
         }
@@ -260,6 +274,7 @@ public:
     }
     // OSC 104 with no params: reset the entire palette to defaults.
     void reset_all_palette() { edit_color({ColorEdit::Target::all, 0, true, {}}); }
+    void reset_entire_palette() { edit_color({ColorEdit::Target::everything, 0, true, {}}); }
     // Whether the alternate screen is active (no scrollback while on it).
     [[nodiscard]] bool on_alt_screen() const noexcept { return on_alt_; }
     // Mouse tracking mode requested by the app (CSI ?1000/1002/1003 + ?1006).
@@ -488,6 +503,7 @@ private:
     void put_ascii_run(std::string_view ascii);           // write glyph at cursor, advance
     void execute(std::uint8_t c0);   // handle a C0 control
     void csi(const vt::CsiDispatch &d);
+    void csi_cold(const vt::CsiDispatch &d);
     void esc(const vt::EscDispatch &d);
     void dcs(std::string_view prefix, std::string_view data);
     void decrqss(std::string_view req);           // DECRQSS: report a setting
@@ -496,21 +512,35 @@ private:
     // Kitty keyboard protocol CSI u variants: push/pop/set/query flags.
     void kitty_keyboard(const vt::CsiDispatch &d);
     void soft_reset(); // DECSTR: reset modes/attrs/region, keep screen content
-    // DEC rectangular area ops (1-based inclusive coords; 0 => screen edge).
-    void fill_rect(int top, int left, int bottom, int right, char32_t cp);
-    void change_rect_attrs(int top, int left, int bottom, int right,
-                           std::span<const int> attrs, bool reverse);
+    // DEC rectangular area ops (xterm screen.c). Rect is 0-based inclusive.
+    struct Rect { int top, left, bottom, right; };
+    [[nodiscard]] std::optional<Rect> parse_rect(std::span<const int> p, std::size_t at) const;
+    void fill_rect(const Rect &rc, char32_t cp, bool erase);      // DECFRA / DECERA
+    void selective_erase_rect(const Rect &rc);                    // DECSERA
+    void copy_rect(const Rect &src, std::span<const int> p);      // DECCRA
+    void mark_rect(const Rect &rc, std::span<const int> sgr, bool reverse); // DECCARA / DECRARA
+    int decsace_{0};  // DECSACE: 2 = exact rectangle, else character stream
 
     void line_feed();
+    void reverse_index();                  // RI
     void carriage_return();
     void backspace();
+    void cursor_back(std::int32_t n);      // BS/CUB, with reverse wrap (?45/?1045)
     void tab();
+    void reset_tab_stops();                // every 8th column (RIS, construction)
     void scroll_up(std::int32_t n);
     void scroll_down(std::int32_t n);      // SD / reverse scroll within region
     void insert_lines(std::int32_t n);     // IL
     void delete_lines(std::int32_t n);     // DL
     void insert_chars(std::int32_t n);     // ICH
     void delete_chars(std::int32_t n);     // DCH
+    void insert_chars_at(std::int32_t r, std::int32_t col, std::int32_t n);
+    void delete_chars_at(std::int32_t r, std::int32_t col, std::int32_t n);
+    // xterm xtermColScroll: DECIC/DECDC (at the cursor) and DECBI/DECFI (at
+    // the left margin) shift the margin box's columns on every region row.
+    void column_scroll(std::int32_t n, bool to_left, std::int32_t at_col);
+    void column_scroll(std::int32_t n, bool to_left);
+    [[nodiscard]] bool col_in_margins(std::int32_t c) const noexcept;
     void erase_chars(std::int32_t n);      // ECH
     void cursor_tab(std::int32_t n);       // CHT (forward tab stops)
     void cursor_back_tab(std::int32_t n);  // CBT (backward tab stops)
@@ -530,11 +560,14 @@ private:
     // not at the margin. Clamping unconditionally meant text written outside
     // the margins was truncated and the columns beyond the right margin could
     // never be reached at all.
+    // xterm dotext/WriteText: a glyph wraps at the right margin unless the
+    // cursor is already past it (then the screen edge), and a wrap lands on
+    // the left margin. With DECLRMM off the margins are the screen edges.
     [[nodiscard]] std::int32_t left_bound() const noexcept {
-        return cursor_within_margins() ? scroll_left_ : 0;
+        return lr_margins_ ? scroll_left_ : 0;
     }
     [[nodiscard]] std::int32_t right_bound() const noexcept {
-        return cursor_within_margins() ? scroll_right_ : size_.cols - 1;
+        return (lr_margins_ && cursor_.col.get() <= scroll_right_) ? scroll_right_ : size_.cols - 1;
     }
     // Is the cursor's column inside the left/right margins? False whenever
     // DECLRMM is off, in which case the margins don't exist.
@@ -551,6 +584,14 @@ private:
     [[nodiscard]] std::int32_t margin_right() const noexcept {
         return lr_margins_ ? scroll_right_ : size_.cols - 1;
     }
+    // xterm's ScrnLeftMargin/ScrnRightMargin (the same thing, by xterm's name).
+    [[nodiscard]] std::int32_t margin_left_abs() const noexcept { return margin_left(); }
+    [[nodiscard]] std::int32_t margin_right_abs() const noexcept { return margin_right(); }
+    // xterm CursorSet: 0-based (row, col), relative to the margins in DECOM.
+    void cursor_set(std::int32_t row, std::int32_t col);
+    // xterm CursorRow/CursorCol: the cursor in cursor_set's coordinates.
+    [[nodiscard]] std::int32_t cursor_row_rel() const noexcept;
+    [[nodiscard]] std::int32_t cursor_col_rel() const noexcept;
     // True if the cursor is within the vertical scroll region (margins only
     // constrain operations when the cursor is inside the region).
     [[nodiscard]] bool cursor_in_region() const noexcept {
@@ -562,8 +603,8 @@ private:
     void set_private_mode(int mode, bool set); // CSI ? Pm h/l
     void enter_alt_screen();
     void leave_alt_screen();
-    void erase_in_display(int mode);
-    void erase_in_line(int mode);
+    void erase_in_display(int mode, bool selective = false);  // ED / DECSED
+    void erase_in_line(int mode, bool selective = false);     // EL / DECSEL
     void move_cursor_abs(Row r, Col c);
     // CUU/CUD/CNL/CPL: move by `delta` rows, stopping at the scroll region's
     // edge if the cursor started inside it. `to_first_col` also returns to the
@@ -634,6 +675,7 @@ private:
     // times). The primary's scrollback rides along in the swapped-out ring,
     // preserved intact.
     RowRing alt_ring_{};
+    bool alt_used_{false}; // alt_ring_ holds a live alternate screen (kept between switches)
     mutable std::vector<Cell> scratch_row_{}; // scratch for padded reads if needed
     Pos cursor_{};
     Pen pen_{};
@@ -660,9 +702,125 @@ private:
     std::int32_t scroll_right_{0};  // set to cols-1 in ctor/resize
     bool lr_margins_{false};        // DECLRMM (?69): left/right margins active
 
-    // Saved cursor state (DECSC/DECRC).
-    Pos saved_cursor_{};
-    Pen saved_pen_{};
+    // Saved cursor state (DECSC/DECRC, CSI s/u). One per buffer, like xterm:
+    // the primary and the alternate screen each keep their own. Everything
+    // the VT420 manual says DECSC saves, plus the pending-wrap flag.
+    struct SavedCursor {
+        bool saved = false;
+        Pos pos{};
+        Pen pen{};
+        bool origin = false;
+        bool autowrap = true;
+        bool wrap_pending = false;
+        bool protect = false;
+        std::uint8_t g0 = 0, g1 = 0;  // Charset values
+        bool use_g1 = false;
+    };
+    SavedCursor saved_[2]{};  // [0] primary, [1] alternate
+
+    // Character protection. DEC (DECSCA) protects against the SELECTIVE erases
+    // (DECSED/DECSEL/DECSERA) only; ISO (SPA/EPA) protects against the plain
+    // erases (ED/EL/ECH/DECERA...) too. A cell's protection rides in its pen.
+    enum class Protect : std::uint8_t { off, dec, iso };
+    Protect protect_kind_{Protect::off};  // which kind was last selected (xterm: one at a time)
+    bool any_protected_{false};           // a protected glyph was ever written (fast-path gate)
+    void set_protect(Protect kind, bool on) noexcept {
+        protect_kind_ = kind;
+        pen_.attr &= ~(Attr::DecProtect | Attr::IsoProtect);
+        if (on) {
+            pen_.attr |= kind == Protect::iso ? Attr::IsoProtect : Attr::DecProtect;
+            any_protected_ = true;
+        }
+    }
+    // Erase primitives that honour protection (see erase_guard).
+    void erase_span(std::int32_t r, std::int32_t c0, std::int32_t c1, Attr guard);
+    [[nodiscard]] Attr erase_guard(bool selective) const noexcept;
+
+    // More modes.
+    bool insert_mode_{false};       // IRM (CSI 4 h): glyphs insert, shifting right
+    bool newline_mode_{false};      // LNM (CSI 20 h): LF/VT/FF also return
+    bool reverse_wrap_{false};      // ?45: BS/CUB wrap back along a soft-wrapped line
+    bool reverse_wrap_ext_{false};  // ?1045: BS/CUB wrap to any previous line
+    bool allow_deccolm_{false};     // ?40: DECCOLM honoured
+    bool deccolm_{false};           // ?3: 132-column mode (reported; host resizes)
+    bool decsclm_{false};           // ?4: smooth scroll (reported only)
+    bool decscnm_{false};           // ?5: reverse video screen
+    bool decnkm_{false};            // ?66: application keypad (DECNKM alias of DECKPAM)
+    bool decbkm_{false};            // ?67: backarrow sends BS
+    bool titeinhibit_{false};       // xterm titeInhibit: 47/1047/1049 don't switch
+    bool decncsm_{false};           // ?95: DECCOLM doesn't clear
+    bool curses_more_{false};       // ?41: xterm curses hack
+    int checksum_ext_{0};           // XTCHECKSUM (CSI Ps # y): DECRQCRA variant bits
+    bool cursor_blink_esc_{false};  // ?12
+    bool kam_{false};               // KAM
+    bool srm_{false};               // SRM
+    std::set<int> inert_modes_{};   // settable DEC modes with no effect on the model
+    int mouse_encoding_{0};         // 0 X10 bytes, 1005 UTF-8, 1006 SGR, 1015 urxvt, 1016 SGR-pixels
+    void set_ansi_mode(int mode, bool set);
+    void xtsave(int mode);
+    void xtrestore(int mode);
+    void set_title_mode(int m, bool on);
+    void window_op(std::span<const int> p, std::uint32_t omitted);
+    [[nodiscard]] std::string report_sgr(const Rect &rc) const;
+    bool title_utf8_{false};        // title modes (CSI > Ps t / T)
+    bool title_hex_{false};         // query titles in hex
+    bool title_set_hex_{false};     // OSC titles arrive in hex
+    [[nodiscard]] std::string title_for_report(const std::string &t) const;
+public:
+    [[nodiscard]] std::string title_from_osc(std::string_view t) const;
+private:
+    int decscl_level_{5};           // DECSCL conformance level (VT520 = 5)
+    bool alt_scroll_{false};        // ?1007 alternate scroll
+    bool meta_sends_esc_{false};    // ?1036
+    bool color_scheme_report_{false};  // ?2031: report light/dark changes
+    bool in_band_resize_{false};    // ?2048: report resizes in-band
+    bool grapheme_mode_{true};      // ?2027: grapheme clustering (always on; reported)
+    // Window/icon title stacks (CSI 22/23 t).
+    struct TitleEntry {
+        std::optional<std::string> window, icon;
+    };
+    std::vector<TitleEntry> title_stack_{};
+    std::string icon_title_{};
+    std::string window_title_{};
+    // Window state as the program last requested it (XTWINOPS), reported
+    // back coherently; the host performs the real thing (WindowOp/ResizePty).
+    bool iconified_{false};
+    bool maximized_{false};
+    Extent restore_size_{};
+    std::int32_t window_x_{0}, window_y_{0};
+    Extent display_{}; // the display, in cells (host-provided; 0 = the screen size)
+    std::optional<Extent> resize_request_{};
+    void request_resize(Extent e) noexcept { resize_request_ = e; }
+
+public:
+    /// The display the window lives on, in cells: what "maximize" and a
+    /// zero-size resize request grow to, and what CSI 19 t reports.
+    void set_display_size(Extent e) noexcept { display_ = e; }
+    /// A size the program asked for (XTWINOPS/DECCOLM/DECSLPP/DECSNLS), not
+    /// yet applied. The reducer applies it between actions, as a terminal
+    /// resizes before reading on; hosts never need to call this.
+    [[nodiscard]] std::optional<Extent> take_resize_request() noexcept { return std::exchange(resize_request_, std::nullopt); }
+    // Window / icon titles (OSC 0/1/2), kept here so XTWINOPS can report and
+    // stack them. Model::title mirrors window_title().
+    void set_window_title(std::string t);
+    void set_icon_title(std::string t) { icon_title_ = std::move(t); }
+    [[nodiscard]] const std::string &window_title() const noexcept { return window_title_; }
+    [[nodiscard]] const std::string &icon_title() const noexcept { return icon_title_; }
+    [[nodiscard]] bool insert_mode() const noexcept { return insert_mode_; }
+    [[nodiscard]] bool newline_mode() const noexcept { return newline_mode_; }
+    [[nodiscard]] bool reverse_video() const noexcept { return decscnm_; }
+    [[nodiscard]] int mouse_encoding() const noexcept { return mouse_encoding_; }
+    [[nodiscard]] bool alternate_scroll() const noexcept { return alt_scroll_; }
+    [[nodiscard]] bool backarrow_sends_bs() const noexcept { return decbkm_; }
+    [[nodiscard]] bool keyboard_locked() const noexcept { return kam_; }
+    [[nodiscard]] bool color_scheme_reports() const noexcept { return color_scheme_report_; }
+    [[nodiscard]] bool in_band_resize() const noexcept { return in_band_resize_; }
+
+private:
+    // XTSAVE / XTRESTORE (CSI ? Pm s / r): saved DEC private mode values.
+    std::vector<std::pair<int, bool>> saved_modes_{};
+    // SGR stack (XTPUSHSGR / XTPOPSGR, CSI # { / # }).
+    std::vector<Pen> sgr_stack_{};
 
     // Terminal modes (DEC private).
     bool cursor_shown_{true};
@@ -678,6 +836,7 @@ private:
     std::vector<ColorEdit> color_edits_{};
     std::uint64_t palette_epoch_{0};
     Palette palette_{}; // the live palette, mirroring color_edits_
+    Rgb configured_fg_{Palette{}.default_fg()}, configured_bg_{Palette{}.default_bg()}; // OSC 110/111 targets
     bool on_alt_{false};
     bool bracketed_paste_{false};
     bool app_cursor_keys_{false};

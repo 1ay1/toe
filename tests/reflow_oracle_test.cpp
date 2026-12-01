@@ -38,7 +38,20 @@ namespace {
 // Recorded from the reference grid reflow (toe 4a78ede, before any of the
 // speed work). The logical-line history (LineLog) reproduces it exactly,
 // with history copied and with it taken zero-copy. See the header comment.
-constexpr std::uint64_t kGolden = 0x992812b5960c06f5ull;
+constexpr std::uint64_t kGolden = 0x41014332788a9920ull; // recorded at f76b6da with the portable generator; current toe matches it bit for bit
+
+// std::uniform_int_distribution's output is implementation-defined (libc++
+// and libstdc++ differ), which made the golden digest platform-specific.
+// This one is the same everywhere: Lemire's multiply-shift on 64-bit draws.
+struct uniform_int_distribution_portable {
+    int lo, hi;
+    uniform_int_distribution_portable(int a, int b) : lo(a), hi(b) {}
+    int operator()(std::mt19937_64 &g) const {
+        const std::uint64_t span = static_cast<std::uint64_t>(hi - lo) + 1;
+        return lo + static_cast<int>((static_cast<unsigned __int128>(g()) * span) >> 64);
+    }
+};
+template <class T> using uniform_int = uniform_int_distribution_portable;
 
 struct Fnv {
     std::uint64_t h = 0xcbf29ce484222325ull;
@@ -93,7 +106,7 @@ void digest(Fnv &f, term::Screen &s, std::int64_t old_total) {
 /// A random screen: `lines` lines of random shape at width `cols`.
 std::string random_history(std::mt19937_64 &rng, int lines, int maxlen) {
     std::string out;
-    std::uniform_int_distribution<int> len(0, maxlen), kind(0, 99), ch(0, 25), col(0, 255);
+    uniform_int<int> len(0, maxlen), kind(0, 99), ch(0, 25), col(0, 255);
     static constexpr const char *kWide[] = {"\xe4\xb8\xad", "\xe6\x96\x87", "\xf0\x9f\x98\x80", "\xe5\xad\x97"};
     for (int i = 0; i < lines; ++i) {
         const int k = kind(rng);
@@ -146,7 +159,7 @@ std::uint64_t run(const Opts &o, std::uint64_t &cases, std::uint64_t &resizes) {
     };
     for (std::uint64_t seed = 1; seed <= 600; ++seed) {
         std::mt19937_64 rng(seed * 0x9E3779B97F4A7C15ull);
-        std::uniform_int_distribution<int> cols(4, 90), rows(2, 24), cap(0, 3), count(1, 6), coin(0, 9);
+        uniform_int<int> cols(4, 90), rows(2, 24), cap(0, 3), count(1, 6), coin(0, 9);
         const int c0 = cols(rng), r0 = rows(rng);
         term::Screen s(Extent{c0, r0});
 #ifndef TOE_ORACLE_REF
@@ -155,19 +168,19 @@ std::uint64_t run(const Opts &o, std::uint64_t &cases, std::uint64_t &resizes) {
         // scrollback: unlimited-ish, small (so the cap evicts), or none
         const int cp = cap(rng);
         s.set_max_history(cp == 0 ? 0u : cp == 1 ? 7u : cp == 2 ? 40u : 1000u);
-        const int lines = std::uniform_int_distribution<int>(0, 120)(rng);
+        const int lines = uniform_int<int>(0, 120)(rng);
         feed(s, random_history(rng, lines, c0 * 3));
         // sometimes leave the cursor mid-line, at a prompt-like position
-        if (coin(rng) < 4) feed(s, "$ " + std::string(static_cast<std::size_t>(std::uniform_int_distribution<int>(0, c0 * 2)(rng)), 'p'));
+        if (coin(rng) < 4) feed(s, "$ " + std::string(static_cast<std::size_t>(uniform_int<int>(0, c0 * 2)(rng)), 'p'));
         // sometimes read history
-        if (coin(rng) < 3) s.scroll(std::uniform_int_distribution<int>(1, 50)(rng));
+        if (coin(rng) < 3) s.scroll(uniform_int<int>(1, 50)(rng));
         ++cases;
         if (o.dumping && seed == o.dump_seed && o.dump_step == -1) { dump_screen(s, "before"); std::exit(0); }
         point(f, seed, -1, [&](Fnv &g) { digest(g, s, s.total_rows()); });   // pushed rows, before any resize
         const int n = count(rng);
         for (int i = 0; i < n; ++i) {
             if (i > 0 && coin(rng) < 4) {   // output between resizes: rows pushed at the new width
-                feed(s, random_history(rng, std::uniform_int_distribution<int>(1, 30)(rng), s.size().cols * 2));
+                feed(s, random_history(rng, uniform_int<int>(1, 30)(rng), s.size().cols * 2));
                 point(f, seed, 100 + i, [&](Fnv &g) { digest(g, s, s.total_rows()); });
             }
             const Extent to{cols(rng), coin(rng) < 6 ? s.size().rows : rows(rng)};
@@ -176,7 +189,7 @@ std::uint64_t run(const Opts &o, std::uint64_t &cases, std::uint64_t &resizes) {
             std::int64_t keep = -1;
             if (coin(rng) < 3) {
                 const std::int64_t cur = s.history_rows() + s.cursor().row.get();
-                keep = cur - std::uniform_int_distribution<int>(0, 2)(rng);
+                keep = cur - uniform_int<int>(0, 2)(rng);
             }
             if (o.dumping && seed == o.dump_seed && o.dump_step == i) dump_screen(s, "pre");
             s.resize(to, keep);

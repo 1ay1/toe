@@ -31,6 +31,10 @@ Screen::Screen(Extent size) : size_{size} {
     ring_.reset(size_.rows, size_.cols, max_history_, Cell{});
     line_attr_.assign(static_cast<std::size_t>(std::max(size_.rows, 0)), LineAttr::normal);
     row_epoch_.assign(static_cast<std::size_t>(std::max(size_.rows, 0)), 0);
+    reset_tab_stops();
+}
+
+void Screen::reset_tab_stops() {
     tab_stops_.assign(static_cast<std::size_t>(std::max(size_.cols, 1)), false);
     for (std::int32_t c = 0; c < size_.cols; c += 8) {
         tab_stops_[static_cast<std::size_t>(c)] = true;
@@ -736,8 +740,9 @@ void Screen::put_ascii_run(std::string_view ascii) {
     std::size_t i = 0;
     const std::size_t n = ascii.size();
     while (i < n) {
-        // The general path handles a pending wrap or a non-default charset.
-        if (wrap_pending_ || charset_g0_ != Charset::Ascii || charset_use_g1_) {
+        // The general path handles a pending wrap, a non-default charset, or
+        // insert mode (each glyph shifts the line).
+        if (wrap_pending_ || charset_g0_ != Charset::Ascii || charset_use_g1_ || insert_mode_) {
             put(static_cast<char32_t>(ascii[i++]));
             continue;
         }
@@ -839,7 +844,7 @@ void Screen::put(char32_t cp) {
     // Fast path: the overwhelmingly common case is a single-width printable that
     // index() + ONE stamp(), skipping the general machinery below. This is the
     // hot loop under any flood, so it's worth the special-case.
-    if (charset_g0_ == Charset::Ascii && !charset_use_g1_ && !wrap_pending_ &&
+    if (charset_g0_ == Charset::Ascii && !charset_use_g1_ && !wrap_pending_ && !insert_mode_ &&
         cp >= 0x20 && cp < 0x7f) {
         const std::int32_t col = cursor_.col.get();
         if (col < right_bound()) {
@@ -910,6 +915,9 @@ void Screen::put(char32_t cp) {
     // A wide write occupies two cells, so clean both.
     {
         const std::int32_t c0 = cursor_.col.get();
+        // IRM: make room first, shifting the rest of the line (to the right
+        // margin) right by the glyph's width; what falls off is lost.
+        if (insert_mode_) insert_chars_at(cursor_.row.get(), c0, w);
         clean_wide_at(cursor_.row, c0);
         if (w == 2) clean_wide_at(cursor_.row, c0 + 1);
     }
@@ -946,7 +954,10 @@ void Screen::execute(std::uint8_t c0) {
     case 0x09: tab(); break;               // HT
     case 0x0A:                              // LF
     case 0x0B:                              // VT
-    case 0x0C: line_feed(); break;         // FF
+    case 0x0C:                              // FF: all three index (xterm CASE_VMOT)
+        line_feed();
+        if (newline_mode_) carriage_return(); // LNM: LF also returns
+        break;
     case 0x0D: carriage_return(); break;   // CR
     case 0x0E: charset_use_g1_ = true; break;  // SO — invoke G1
     case 0x0F: charset_use_g1_ = false; break; // SI — invoke G0
@@ -1100,35 +1111,115 @@ bool Screen::set_hover(std::int32_t vrow, std::int32_t col) noexcept {
     return true;
 }
 
+// IND / LF / VT / FF (xterm xtermIndex): down one row, scrolling the region
+// only when the cursor is ON its bottom margin AND inside the left/right
+// margins. Below the region, or outside the column margins, it's a plain
+// cursor-down that stops at the screen edge.
 void Screen::line_feed() {
     wrap_pending_ = false;
-    if (cursor_.row.get() == scroll_bottom_) {
-        scroll_up(1); // at the bottom margin: scroll the region
-    } else if (cursor_.row.get() + 1 < size_.rows) {
+    const std::int32_t r = cursor_.row.get();
+    const bool col_inside = !lr_margins_ || (cursor_.col.get() >= scroll_left_ && cursor_.col.get() <= scroll_right_);
+    if (r == scroll_bottom_ && col_inside) {
+        scroll_up(1);
+    } else if (r + 1 < size_.rows && r != scroll_bottom_) {
         ++cursor_.row;
+    }
+    touch();
+}
+
+// RI (xterm RevIndex): the mirror of line_feed.
+void Screen::reverse_index() {
+    wrap_pending_ = false;
+    const std::int32_t r = cursor_.row.get();
+    const bool col_inside = !lr_margins_ || (cursor_.col.get() >= scroll_left_ && cursor_.col.get() <= scroll_right_);
+    if (r == scroll_top_ && col_inside) {
+        scroll_down(1);
+    } else if (r > 0 && r != scroll_top_) {
+        --cursor_.row;
     }
     touch();
 }
 
 void Screen::carriage_return() {
     wrap_pending_ = false;
-    // CR returns to the left margin when the cursor is at or right of it, else
-    // to column 0. Uses the margin itself, not the cursor-relative bound.
-    cursor_.col = Col{(cursor_.col.get() >= margin_left()) ? margin_left() : 0};
+    // To the left margin when at/right of it (always, in origin mode), else
+    // column 0: a cursor addressed outside the margins isn't pulled in.
+    const std::int32_t left = margin_left();
+    cursor_.col = Col{(origin_mode_ || cursor_.col.get() >= left) ? left : 0};
     touch();
 }
 
-void Screen::backspace() {
-    wrap_pending_ = false;
-    if (cursor_.col.get() > 0) {
-        --cursor_.col;
-        touch();
+// BS / CUB (xterm CursorBack), including both reverse-wrap modes:
+//   ?45   with ?7: back over the left margin onto the previous row IF it
+//         soft-wrapped into this one (the logical line), stopping otherwise.
+//   ?1045 with ?7: wrap to the previous row unconditionally, and from the top
+//         margin to the bottom margin.
+// With a pending wrap (cursor past the last column), the first step only
+// cancels the pending wrap.
+void Screen::cursor_back(std::int32_t n) {
+    const bool rev = reverse_wrap_ && autowrap_;
+    const bool rev2 = reverse_wrap_ext_ && autowrap_;
+    std::int32_t left = margin_left();
+    const std::int32_t right = margin_right();
+    const std::int32_t top = scroll_top_, bottom = scroll_bottom_;
+    std::int32_t col = cursor_.col.get(), row = cursor_.row.get();
+    if (col < left) left = 0; // already outside the margin: let it go
+
+    std::int32_t count = n;
+    if (count > 0) {
+        if ((rev || rev2) && wrap_pending_) --count;
+        else --col;
     }
+    bool fetched = true; // `row` is the cursor's own row
+    for (;;) {
+        if (col < left) {
+            if (rev2) {
+                col = right;
+                if (row == top) row = bottom + 1;
+            } else if (!rev) {
+                col = left;
+                break;
+            }
+            fetched = false;
+            --row;
+        }
+        if (!fetched) {
+            fetched = true;
+            if (row < 0) { row = 0; col = left; break; }
+            if (row != cursor_.row.get()) {
+                if (!rev2 && !ring_.view_wrapped(row)) {
+                    if (row < bottom) ++row; // reverse-wrap failed
+                    col = left;
+                    break;
+                }
+                col = right;
+            }
+        }
+        if (--count <= 0) break;
+        --col;
+    }
+    cursor_.row = Row{std::clamp(row, 0, size_.rows - 1)};
+    cursor_.col = Col{std::clamp(col, 0, size_.cols - 1)};
+    wrap_pending_ = false;
+    touch();
 }
 
+void Screen::backspace() { cursor_back(1); }
+
+// HT (xterm TabToNextStop): next stop, never past the right margin when
+// DECLRMM is on, else the last column.
 void Screen::tab() {
-    const std::int32_t next = next_tab_stop(cursor_.col.get());
-    cursor_.col = Col{std::min(next, size_.cols - 1)};
+    // xterm TabNext: with the curses "more" fix (?41), a TAB in the
+    // pending-wrap state wraps first, then tabs on the new line.
+    if (curses_more_ && wrap_pending_ && autowrap_) {
+        line_feed();
+        cursor_.col = Col{0};
+        wrap_pending_ = false;
+    }
+    std::int32_t next = next_tab_stop(cursor_.col.get());
+    const std::int32_t max = lr_margins_ ? scroll_right_ : size_.cols - 1;
+    if (next > max) next = max;
+    if (next > cursor_.col.get()) cursor_.col = Col{next};
     touch();
 }
 
@@ -1280,6 +1371,8 @@ void Screen::scroll_down(std::int32_t n) {
 void Screen::insert_lines(std::int32_t n) {
     // IL only acts inside the scroll region and only when the cursor is within.
     if (cursor_.row.get() < scroll_top_ || cursor_.row.get() > scroll_bottom_) return;
+    // xterm InsertLine/DeleteLine: only with the cursor inside the column margins.
+    if (!col_in_margins(cursor_.col.get())) return;
     n = std::clamp(n, 0, scroll_bottom_ - cursor_.row.get() + 1);
     if (n == 0) return;
     const std::int32_t top = cursor_.row.get();
@@ -1332,6 +1425,8 @@ std::int32_t Screen::collapse_blank_rows(std::int64_t from, std::int64_t to) {
 
 void Screen::delete_lines(std::int32_t n) {
     if (cursor_.row.get() < scroll_top_ || cursor_.row.get() > scroll_bottom_) return;
+    // xterm InsertLine/DeleteLine: only with the cursor inside the column margins.
+    if (!col_in_margins(cursor_.col.get())) return;
     n = std::clamp(n, 0, scroll_bottom_ - cursor_.row.get() + 1);
     if (n == 0) return;
     const std::int32_t top = cursor_.row.get();
@@ -1357,38 +1452,55 @@ void Screen::delete_lines(std::int32_t n) {
     touch();
 }
 
-void Screen::insert_chars(std::int32_t n) {
-    const Row r = cursor_.row;
-    const std::int32_t start = cursor_.col.get();
+void Screen::insert_chars(std::int32_t n) { insert_chars_at(cursor_.row.get(), cursor_.col.get(), n); wrap_pending_ = false; }
+void Screen::delete_chars(std::int32_t n) { delete_chars_at(cursor_.row.get(), cursor_.col.get(), n); wrap_pending_ = false; }
+
+// ICH on row `r` at column `start` (xterm ScrnInsertChar): shifts the cells
+// right within the right margin, blanking the gap. No-op outside the margins.
+void Screen::insert_chars_at(std::int32_t r, std::int32_t start, std::int32_t n) {
     const std::int32_t right = margin_right();
     if (start < margin_left() || start > right) return; // outside the region
     n = std::clamp(n, 0, right + 1 - start);
     if (n == 0) return;
-    // Shift cells [start, right-n] right by n within the margin; blank the gap.
-    for (std::int32_t c = right; c >= start + n; --c) {
-        copy_cell(r.get(), c, r.get(), c - n);
-    }
-    for (std::int32_t c = start; c < start + n; ++c) at(r, Col{c}) = blank_cell();
+    stamp(r);
+    for (std::int32_t c = right; c >= start + n; --c) copy_cell(r, c, r, c - n);
+    for (std::int32_t c = start; c < start + n; ++c) at(Row{r}, Col{c}) = blank_cell();
     touch();
 }
 
-void Screen::delete_chars(std::int32_t n) {
-    const Row r = cursor_.row;
-    const std::int32_t start = cursor_.col.get();
+void Screen::delete_chars_at(std::int32_t r, std::int32_t start, std::int32_t n) {
     const std::int32_t right = margin_right();
     if (start < margin_left() || start > right) return;
     n = std::clamp(n, 0, right + 1 - start);
     if (n == 0) return;
-    for (std::int32_t c = start; c <= right - n; ++c) copy_cell(r.get(), c, r.get(), c + n);
-    for (std::int32_t c = right - n + 1; c <= right; ++c) at(r, Col{c}) = blank_cell();
+    stamp(r);
+    for (std::int32_t c = start; c <= right - n; ++c) copy_cell(r, c, r, c + n);
+    for (std::int32_t c = right - n + 1; c <= right; ++c) at(Row{r}, Col{c}) = blank_cell();
     touch();
 }
 
+// xterm xtermColScroll: ICH (or DCH, `to_left`) of `n` columns at `at_col`
+// on every row of the scroll region, if the cursor is inside the margin box.
+// DECIC/DECDC use the cursor column; DECBI/DECFI the left margin.
+void Screen::column_scroll(std::int32_t n, bool to_left, std::int32_t at_col) {
+    if (n <= 0) return;
+    const std::int32_t row = cursor_.row.get(), col = cursor_.col.get();
+    if (row < scroll_top_ || row > scroll_bottom_ || col < margin_left() || col > margin_right()) return;
+    for (std::int32_t r = scroll_top_; r <= scroll_bottom_; ++r) {
+        if (to_left) delete_chars_at(r, at_col, n);
+        else insert_chars_at(r, at_col, n);
+    }
+}
+void Screen::column_scroll(std::int32_t n, bool to_left) { column_scroll(n, to_left, margin_left()); }
+
+bool Screen::col_in_margins(std::int32_t c) const noexcept { return c >= margin_left() && c <= margin_right(); }
+
+// ECH (xterm do_erase_char): ignores the margins; honours ISO protection.
 void Screen::erase_chars(std::int32_t n) {
-    const Row r = cursor_.row;
     const std::int32_t start = cursor_.col.get();
-    n = std::clamp(n, 0, size_.cols - start); // ECH ignores margins (per spec)
-    for (std::int32_t c = start; c < start + n; ++c) at(r, Col{c}) = blank_cell();
+    n = std::clamp(n, 1, size_.cols - start);
+    erase_span(cursor_.row.get(), start, start + n, erase_guard(false));
+    wrap_pending_ = false;
     touch();
 }
 
@@ -1431,55 +1543,127 @@ void Screen::set_lr_margins(int left, int right) {
     }
 }
 
+// DECSC: everything the VT420 manual lists (position, SGR, charsets, wrap
+// flag, origin mode, selective-erase attribute), plus the pending-wrap state.
+// One slot per buffer, as in xterm (sc[whichBuf]).
 void Screen::save_cursor() {
-    saved_cursor_ = cursor_;
-    saved_pen_ = pen_;
+    SavedCursor &sc = saved_[on_alt_ ? 1 : 0];
+    sc.saved = true;
+    sc.pos = cursor_;
+    sc.pen = pen_;
+    sc.origin = origin_mode_;
+    sc.autowrap = autowrap_;
+    sc.wrap_pending = wrap_pending_;
+    sc.protect = (pen_.attr & Attr::DecProtect) != Attr::None;
+    sc.g0 = static_cast<std::uint8_t>(charset_g0_);
+    sc.g1 = static_cast<std::uint8_t>(charset_g1_);
+    sc.use_g1 = charset_use_g1_;
 }
 
+// DECRC (xterm CursorRestore). Never saved: home, default charsets.
 void Screen::restore_cursor() {
-    cursor_.row = Row{std::clamp(saved_cursor_.row.get(), 0, size_.rows - 1)};
-    cursor_.col = Col{std::clamp(saved_cursor_.col.get(), 0, size_.cols - 1)};
-    pen_ = saved_pen_;
-    wrap_pending_ = false;
+    const SavedCursor &sc = saved_[on_alt_ ? 1 : 0];
+    if (sc.saved) {
+        charset_g0_ = static_cast<Charset>(sc.g0);
+        charset_g1_ = static_cast<Charset>(sc.g1);
+        charset_use_g1_ = sc.use_g1;
+    } else {
+        charset_g0_ = charset_g1_ = Charset::Ascii;
+        charset_use_g1_ = false;
+    }
+    origin_mode_ = sc.origin;
+    // DECRC restores attributes, origin mode and protection (xterm
+    // DECSC_FLAGS), and the pending-wrap flag, but NOT autowrap itself.
+    pen_ = sc.pen;  // carries its protection bits (DECSC saves the DECSCA state)
+    if (sc.protect) protect_kind_ = Protect::dec;
+    const std::int32_t row = sc.pos.row.get(), col = sc.pos.col.get();
+    cursor_.row = Row{std::clamp(row, 0, size_.rows - 1)};
+    cursor_.col = Col{std::clamp(col, 0, size_.cols - 1)};
+    wrap_pending_ = sc.wrap_pending;
     touch();
 }
 
-// CSI ? Pm h / l — DEC private mode set/reset.
+// CSI ? Pm h / l — DEC private mode set/reset (xterm dpmodes).
 void Screen::set_private_mode(int mode, bool set) {
     switch (mode) {
     case 1: // DECCKM — application cursor keys.
         app_cursor_keys_ = set;
         break;
+    case 3: // DECCOLM: 80/132 columns. Only when allowed (?40); the host
+            // does the actual resize. Clears the screen, resets margins, homes
+            // (unless DECNCSM ?95).
+        if (!allow_deccolm_) break;
+        deccolm_ = set;
+        if (size_.cols != (set ? 132 : 80))
+            request_resize(Extent{set ? 132 : 80, size_.rows});
+        scroll_top_ = 0;
+        scroll_bottom_ = size_.rows - 1;
+        scroll_left_ = 0;
+        scroll_right_ = size_.cols - 1;
+        lr_margins_ = false;
+        if (!decncsm_) erase_in_display(2);
+        cursor_ = Pos{};
+        wrap_pending_ = false;
+        break;
+    case 4: decsclm_ = set; break;  // DECSCLM smooth scroll (no visual effect here)
+    case 5:                          // DECSCNM reverse video (host inverts default colours)
+        if (decscnm_ != set) { decscnm_ = set; stamp_all(); }
+        break;
     case 6: // DECOM — origin mode: CUP/HVP/VPA become relative to the scroll
             // region (and left/right margins), and the cursor cannot leave it.
             // Setting or resetting it homes the cursor, per DEC STD 070.
         origin_mode_ = set;
-        cursor_ = Pos{Row{origin_mode_ ? scroll_top_ : 0},
-                      Col{origin_mode_ ? margin_left() : 0}};
-        wrap_pending_ = false;
-        touch();
+        cursor_set(0, 0);
         break;
     case 7: // DECAWM — autowrap at right margin.
         autowrap_ = set;
+        if (!set) wrap_pending_ = false;
         break;
-    case 25: // DECTCEM — show/hide cursor.
-        cursor_shown_ = set;
+    case 9: mouse_mode_ = set ? MouseMode::x10 : MouseMode::off; break; // X10 mouse
+    case 12: cursor_blink_esc_ = set; break;  // att610 cursor blink
+    case 25: cursor_shown_ = set; break;      // DECTCEM
+    case 40: allow_deccolm_ = set; break;     // allow 80<->132
+    case 41: curses_more_ = set; break;       // curses "more" fix (TAB after a full line)
+    case 45: reverse_wrap_ = set; break;      // reverse wraparound
+    case 1045: reverse_wrap_ext_ = set; break; // extended reverse wraparound
+    case 66: app_keypad_ = set; break;        // DECNKM == DECKPAM/DECKPNM
+    case 67: decbkm_ = set; break;            // DECBKM backarrow sends BS
+    case 69: // DECLRMM (DECVSSM) — enable/disable left+right margins.
+        lr_margins_ = set;
+        if (!set) { scroll_left_ = 0; scroll_right_ = size_.cols - 1; }
         break;
-    case 1000: // X11 mouse: report button press/release.
-        mouse_mode_ = set ? MouseMode::normal : MouseMode::off;
+    case 95: if (decscl_level_ >= 5) decncsm_ = set; break; // DECNCSM (VT510)
+    case 1000: mouse_mode_ = set ? MouseMode::normal : MouseMode::off; break;
+    case 1002: mouse_mode_ = set ? MouseMode::button : MouseMode::off; break;
+    case 1003: mouse_mode_ = set ? MouseMode::any : MouseMode::off; break;
+    case 1004: focus_events_ = set; break;
+    // Mouse coordinate encodings are mutually exclusive (xterm extend_coords).
+    case 1005: case 1006: case 1015: case 1016:
+        mouse_encoding_ = set ? mode : (mouse_encoding_ == mode ? 0 : mouse_encoding_);
+        mouse_sgr_ = mouse_encoding_ == 1006 || mouse_encoding_ == 1016;
         break;
-    case 1002: // button-event tracking (drag).
-        mouse_mode_ = set ? MouseMode::button : MouseMode::off;
+    case 1007: alt_scroll_ = set; break;
+    case 1036: meta_sends_esc_ = set; break;
+    case 1046: titeinhibit_ = !set; break;    // allow alternate screen switching
+    case 47:   // alternate screen (xterm ALTBUF): switch, no clear
+    case 1047: // alternate screen; clear it when LEAVING (xterm OPT_ALTBUF)
+    case 1049: // save cursor, switch, clear (xterm OPT_ALTBUF_CURSOR)
+        if (titeinhibit_) break;
+        if (set) {
+            if (mode == 1049) save_cursor();
+            if (!on_alt_) enter_alt_screen();
+            if (mode == 1049) erase_in_display(2);
+        } else if (on_alt_) {
+            if (mode == 1047) erase_in_display(2);
+            leave_alt_screen();
+            if (mode == 1049) restore_cursor();
+        }
         break;
-    case 1003: // any-event tracking (motion).
-        mouse_mode_ = set ? MouseMode::any : MouseMode::off;
+    case 1048: // save/restore cursor, as DECSC/DECRC
+        if (titeinhibit_) break;
+        if (set) save_cursor(); else restore_cursor();
         break;
-    case 1006: // SGR extended mouse coordinates.
-        mouse_sgr_ = set;
-        break;
-    case 2004: // bracketed paste.
-        bracketed_paste_ = set;
-        break;
+    case 2004: bracketed_paste_ = set; break;
     case 2026: // synchronized output: batch a frame, present atomically.
         if (set) {
             if (!sync_output_) sync_frozen_gen_ = generation_; // freeze at the
@@ -1488,61 +1672,109 @@ void Screen::set_private_mode(int mode, bool set) {
             sync_output_ = false; // unfreeze -> generation() jumps, host draws once
         }
         break;
-    case 1004: // focus reporting (CSI I / CSI O on focus in/out).
-        focus_events_ = set;
+    case 2027: break;                          // grapheme clustering: always on
+    case 2031: color_scheme_report_ = set; break; // light/dark change notifications
+    case 2048: in_band_resize_ = set; break;   // in-band resize reports
+    // Modes xterm lets an app set and read back that have no effect on the
+    // screen model (printer, NRCS, keyboard-mapping and font controls):
+    // stored so DECRQM reports them truthfully.
+    case 18: case 19: case 35: case 42: case 44: case 46: case 1001: case 1010:
+    case 1011: case 1014: case 1034: case 1035: case 1037: case 1039: case 1040:
+    case 1041: case 1042: case 1043: case 1044: case 1050: case 1051: case 1052:
+    case 1053: case 1060: case 1061: case 1070: case 2001: case 2002: case 2003:
+    case 2005: case 2006: case 8452:
+        if (set) inert_modes_.insert(mode); else inert_modes_.erase(mode);
         break;
-    case 12: // cursor blink (att610). Accepted; the host drives blink timing.
-        break;
-    case 1047: // alternate screen buffer (no clear-on-enter).
-    case 1049: // alternate screen + save/restore cursor (the common one).
-    case 47:   // legacy alternate screen.
-        if (set) {
-            enter_alt_screen();
-        } else {
-            leave_alt_screen();
-        }
-        break;
-    case 69: // DECLRMM (DECVSSM) — enable/disable left+right margins.
-        lr_margins_ = set;
-        if (!set) { scroll_left_ = 0; scroll_right_ = size_.cols - 1; }
-        break;
-    default:
-        break; // unhandled private mode
+    default: return; // unknown: ignored, and reported as such by DECRQM
     }
     touch();
 }
 
-// DECRQM: report whether a mode is set. Reply is CSI [?] Ps ; Pv $ y, where Pv
-// is 0 (unrecognized), 1 (set), 2 (reset), 3 (permanently set), 4 (perm reset).
-void Screen::report_mode(int mode, bool priv) {
-    enum : int { kUnknown = 0, kSet = 1, kReset = 2 };
-    int pv = kUnknown;
+// CSI Pm h / l — ANSI modes (xterm ansi_modes).
+void Screen::set_ansi_mode(int mode, bool set) {
+    switch (mode) {
+    case 2: kam_ = set; break;          // KAM: keyboard locked (host honours)
+    case 4: insert_mode_ = set; break;  // IRM
+    case 12: srm_ = set; break;         // SRM: local echo off when set
+    case 20: newline_mode_ = set; break; // LNM
+    default: return;
+    }
+    touch();
+}
 
+// DECRQM: report whether a mode is set (xterm do_dec_rqm / do_ansi_rqm).
+// Pv: 0 not recognised, 1 set, 2 reset, 3 permanently set, 4 permanently reset.
+void Screen::report_mode(int mode, bool priv) {
+    enum : int { kUnknown = 0, kSet = 1, kReset = 2, kPermSet = 3, kPermReset = 4 };
+    int pv = kUnknown;
     const auto b = [](bool on) { return on ? kSet : kReset; };
 
     if (priv) {
         switch (mode) {
         case 1:    pv = b(app_cursor_keys_); break;          // DECCKM
+        case 2:    pv = kSet; break;                        // DECANM: ANSI, not VT52
+        case 3:    pv = b(deccolm_); break;                 // DECCOLM
+        case 4:    pv = b(decsclm_); break;                 // DECSCLM
+        case 5:    pv = b(decscnm_); break;                 // DECSCNM
         case 6:    pv = b(origin_mode_); break;             // DECOM
         case 7:    pv = b(autowrap_); break;                 // DECAWM
-        case 12:   pv = kReset; break;      // cursor blink: accepted, host-driven
+        case 8:    pv = kPermReset; break;                  // DECARM: host autorepeat
+        case 9:    pv = b(mouse_mode_ == MouseMode::x10); break;
+        case 12:   pv = b(cursor_blink_esc_); break;
+        case 18: case 19: case 35: case 42: case 44: case 46: case 1001: case 1010:
+        case 1011: case 1014: case 1034: case 1035: case 1037: case 1039: case 1040:
+        case 1041: case 1042: case 1043: case 1044: case 1050: case 1051: case 1052:
+        case 1053: case 1060: case 1061: case 1070: case 2001: case 2002: case 2003:
+        case 2005: case 2006: case 8452:
+            pv = b(inert_modes_.contains(mode));
+            break;
         case 25:   pv = b(cursor_shown_); break;            // DECTCEM
+        case 40:   pv = b(allow_deccolm_); break;
+        case 41:   pv = b(curses_more_); break;
+        case 45:   pv = b(reverse_wrap_); break;
+        case 47: case 1047: case 1049: pv = b(on_alt_); break;
+        case 1048: pv = b(saved_[on_alt_ ? 1 : 0].saved); break;
+        case 66:   pv = b(app_keypad_); break;              // DECNKM
+        case 67:   pv = b(decbkm_); break;                  // DECBKM
         case 69:   pv = b(lr_margins_); break;              // DECLRMM
+        case 95:   pv = b(decncsm_); break;                 // DECNCSM
         case 1000: pv = b(mouse_mode_ == MouseMode::normal); break;
         case 1002: pv = b(mouse_mode_ == MouseMode::button); break;
         case 1003: pv = b(mouse_mode_ == MouseMode::any); break;
-        case 1004: pv = b(focus_events_); break;            // focus reporting
-        case 1006: pv = b(mouse_sgr_); break;
-        case 47:                                            // legacy alt screen
-        case 1047:                                          // alt screen, no clear
-        case 1049: pv = b(on_alt_); break;                  // alt screen + cursor
+        case 1004: pv = b(focus_events_); break;
+        case 1005: case 1006: case 1015: case 1016: pv = b(mouse_encoding_ == mode); break;
+        case 1007: pv = b(alt_scroll_); break;
+        case 1036: pv = b(meta_sends_esc_); break;
+        case 1045: pv = b(reverse_wrap_ext_); break;
+        case 1046: pv = b(!titeinhibit_); break;
         case 2004: pv = b(bracketed_paste_); break;
-        case 2026: pv = b(sync_output_); break;             // synchronized output
+        case 2026: pv = b(sync_output_); break;
+        case 2027: pv = kPermSet; break;                   // grapheme clustering
+        case 2031: pv = b(color_scheme_report_); break;
+        case 2048: pv = b(in_band_resize_); break;
+        // DEC modes a VT520 has that make no sense for a soft terminal: xterm
+        // reports them permanently reset, and so do we.
+        case 10: case 11: case 13: case 14: case 16: case 34: case 36:
+        case 53: case 57: case 58: case 59: case 60: case 61: case 64: case 68: case 73:
+        case 81: case 96: case 97: case 98: case 99: case 100: case 101: case 102:
+        case 103: case 104: case 106: case 108: case 109: case 110: case 111: case 112:
+        case 113: case 114: case 115: case 116: case 117:
+            pv = kPermReset;
+            break;
         default:   pv = kUnknown; break;
         }
     } else {
-        // ANSI modes: none of IRM/LNM are modelled, so they read unrecognized.
-        pv = kUnknown;
+        switch (mode) {
+        case 2:  pv = b(kam_); break;            // KAM
+        case 3:  pv = kReset; break;             // CRM (xterm: maybe reset)
+        case 4:  pv = b(insert_mode_); break;    // IRM
+        case 12: pv = b(srm_); break;            // SRM
+        case 20: pv = b(newline_mode_); break;   // LNM
+        case 1: case 5: case 7: case 10: case 11: case 13: case 14: case 15:
+        case 16: case 17: case 18: case 19:
+            pv = kPermReset; break;               // GATM SRTM VEM HEM PUM FEAM FETM MATM TTM SATM TSM EBM
+        default: pv = kUnknown; break;
+        }
     }
 
     std::string r = "\x1b[";
@@ -1552,6 +1784,219 @@ void Screen::report_mode(int mode, bool priv) {
     r += std::to_string(pv);
     r += "$y";
     reply(r);
+}
+
+// XTSAVE / XTRESTORE (CSI ? Pm s / r): save/restore DEC private modes.
+void Screen::xtsave(int mode) {
+    bool v;
+    switch (mode) {
+    case 1: v = app_cursor_keys_; break;
+    case 3: v = deccolm_; break;
+    case 5: v = decscnm_; break;
+    case 6: v = origin_mode_; break;
+    case 7: v = autowrap_; break;
+    case 12: v = cursor_blink_esc_; break;
+    case 25: v = cursor_shown_; break;
+    case 40: v = allow_deccolm_; break;
+    case 45: v = reverse_wrap_; break;
+    case 47: case 1047: case 1049: v = on_alt_; break;
+    case 66: v = app_keypad_; break;
+    case 67: v = decbkm_; break;
+    case 69: v = lr_margins_; break;
+    case 1000: v = mouse_mode_ == MouseMode::normal; break;
+    case 1002: v = mouse_mode_ == MouseMode::button; break;
+    case 1003: v = mouse_mode_ == MouseMode::any; break;
+    case 1004: v = focus_events_; break;
+    case 1005: case 1006: case 1015: case 1016: v = mouse_encoding_ == mode; break;
+    case 1045: v = reverse_wrap_ext_; break;
+    case 2004: v = bracketed_paste_; break;
+    default: return;
+    }
+    for (auto &[m, val] : saved_modes_)
+        if (m == mode) { val = v; return; }
+    if (saved_modes_.size() < 64) saved_modes_.emplace_back(mode, v);
+}
+
+void Screen::xtrestore(int mode) {
+    for (const auto &[m, v] : saved_modes_)
+        if (m == mode) { set_private_mode(mode, v); return; }
+}
+
+void Screen::set_title_mode(int m, bool on) {
+    // xterm title modes: 0 set-in-hex, 1 query-in-hex, 2 set-UTF-8, 3
+    // query-UTF-8. toe stores titles as UTF-8 either way; hex changes the
+    // encoding on the wire.
+    if (m == 0) title_set_hex_ = on;
+    if (m == 1) title_hex_ = on;
+    if (m == 2 || m == 3) title_utf8_ = on;
+}
+
+// A title as a window-op report sends it: hex when query-hex mode is on.
+std::string Screen::title_for_report(const std::string &t) const {
+    if (!title_hex_) return t;
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string h;
+    for (unsigned char c : t) {
+        h += kHex[c >> 4];
+        h += kHex[c & 15];
+    }
+    return h;
+}
+
+// A title as an OSC 0/1/2 delivers it: decoded from hex in set-hex mode
+// (an odd or invalid hex string is taken literally, as xterm does).
+std::string Screen::title_from_osc(std::string_view t) const {
+    if (!title_set_hex_ || t.size() % 2 != 0) return std::string(t);
+    std::string out;
+    for (std::size_t i = 0; i < t.size(); i += 2) {
+        const auto nib = [](char c) {
+            return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        };
+        const int hi = nib(t[i]), lo = nib(t[i + 1]);
+        if (hi < 0 || lo < 0) return std::string(t);
+        out += static_cast<char>(hi * 16 + lo);
+    }
+    return out;
+}
+
+// XTREPORTSGR (xterm xtermReportSGR + xtermFormatSGR): the attributes and
+// colours common to every cell of a rectangle, as an SGR string.
+std::string Screen::report_sgr(const Rect &rc) const {
+    Attr common = static_cast<Attr>(0xffff);
+    std::optional<Color> fg, bg;
+    bool fg_same = true, bg_same = true, first = true;
+    bool dbl = true; // every cell double-underlined (xterm ATR_DBL_UNDER, SGR 21)
+    for (int r = rc.top; r <= rc.bottom; ++r) {
+        for (int c = rc.left; c <= rc.right; ++c) {
+            const Pen &p = at(Row{r}, Col{c}).pen;
+            common &= p.attr;
+            dbl = dbl && has(p.attr, Attr::Underline) && p.underline == Underline::Double;
+            if (first) { fg = p.fg; bg = p.bg; first = false; continue; }
+            if (!(p.fg == *fg)) fg_same = false;
+            if (!(p.bg == *bg)) bg_same = false;
+        }
+    }
+    std::string s = "\x1b[0";
+    if (has(common, Attr::Bold)) s += ";1";
+    if (has(common, Attr::Underline) && !dbl) s += ";4";
+    if (has(common, Attr::Blink)) s += ";5";
+    if (has(common, Attr::Reverse)) s += ";7";
+    if (has(common, Attr::Hidden)) s += ";8";
+    if (has(common, Attr::Faint)) s += ";2";
+    if (has(common, Attr::Italic)) s += ";3";
+    if (has(common, Attr::Strike)) s += ";9";
+    if (dbl) s += ";21";
+    const auto color = [&](const Color &col, bool is_fg) {
+        if (auto ix = col.as<IndexedColor>()) {
+            const int n = ix->index;
+            if (n >= 16) s += (is_fg ? ";38:5:" : ";48:5:") + std::to_string(n);
+            else s += ";" + std::to_string(n >= 8 ? (is_fg ? 90 : 100) + n - 8 : (is_fg ? 30 : 40) + n);
+        } else if (auto tc = col.as<TrueColor>()) {
+            s += is_fg ? ";38:2::" : ";48:2::";
+            s += std::to_string(tc->rgb.r) + ':' + std::to_string(tc->rgb.g) + ':' + std::to_string(tc->rgb.b);
+        }
+    };
+    if (fg && fg_same) color(*fg, true);
+    if (bg && bg_same) color(*bg, false);
+    return s + 'm';
+}
+
+// XTWINOPS (CSI Ps ; Ps ; Ps t), xterm window_ops. A library has no window,
+// so the window-manager ops (move, iconify, raise, resize) are reported to
+// the host via the reported sizes only; every REPORT is answered.
+void Screen::window_op(std::span<const int> p, std::uint32_t omitted) {
+    const int op = param_raw(p, 0, 0);
+    const auto rep = [&](int a, int b, int c) {
+        reply("\x1b[" + std::to_string(a) + ';' + std::to_string(b) + ';' + std::to_string(c) + 't');
+    };
+    const auto emit = [&](Cmd c) { if (pending_) pending_->emplace_back(std::move(c)); };
+    const int cw = cell_w_ > 0 ? cell_w_ : 10, ch = cell_h_ > 0 ? cell_h_ : 20;
+    const Extent disp = display_.cols > 0 ? display_ : size_;
+    const auto resize_to = [&](int cols, int rows) {
+        cols = std::clamp(cols, 2, 1000);
+        rows = std::clamp(rows, 2, 1000);
+        if (cols != size_.cols || rows != size_.rows) request_resize(Extent{cols, rows});
+    };
+    // xterm: an omitted size keeps the current one, 0 means the display's.
+    const auto dim = [&](std::size_t i, int cur, int display) {
+        if (i >= p.size() || (i < 32 && ((omitted >> i) & 1u))) return cur; // DEFAULT: keep
+        return p[i] == 0 ? display : p[i];                                    // 0: the display's
+    };
+    using K = WindowOp::Kind;
+    switch (op) {
+    case 1: iconified_ = false; emit(WindowOp{K::deiconify}); break;
+    case 2: iconified_ = true; emit(WindowOp{K::iconify}); break;
+    case 3: // move to x;y (pixels)
+        window_x_ = param_raw(p, 1, 0);
+        window_y_ = param_raw(p, 2, 0);
+        emit(WindowOp{K::move, window_x_, window_y_});
+        break;
+    case 4: // resize text area to height;width pixels
+        resize_to(dim(2, size_.cols * cw, disp.cols * cw) / cw, dim(1, size_.rows * ch, disp.rows * ch) / ch);
+        break;
+    case 5: emit(WindowOp{K::raise}); break;
+    case 6: emit(WindowOp{K::lower}); break;
+    case 7: emit(WindowOp{K::refresh}); break;
+    case 8: // resize text area to rows;cols
+        resize_to(dim(2, size_.cols, disp.cols), dim(1, size_.rows, disp.rows));
+        break;
+    case 9:   // maximize: 0 restore, 1 both, 2 vertically, 3 horizontally
+    case 10: { // full-screen: 0 leave, 1 enter, 2 toggle
+        int which = param_raw(p, 1, 0);
+        if (op == 10 && which == 2) which = maximized_ ? 0 : 1;
+        if (which == 0) {
+            if (maximized_) resize_to(restore_size_.cols, restore_size_.rows);
+            maximized_ = false;
+            emit(WindowOp{K::restore});
+        } else {
+            if (!maximized_) restore_size_ = size_;
+            maximized_ = true;
+            const bool h = op == 10 || which == 1 || which == 3, v = op == 10 || which == 1 || which == 2;
+            resize_to(h ? disp.cols : size_.cols, v ? disp.rows : size_.rows);
+            emit(WindowOp{op == 10 ? K::fullscreen : K::maximize});
+        }
+        break;
+    }
+    case 11: reply(iconified_ ? "\x1b[2t" : "\x1b[1t"); break;  // window state
+    case 13: rep(3, window_x_, window_y_); break;                // position
+    case 14: rep(4, size_.rows * ch, size_.cols * cw); break;    // text area / window, pixels
+    case 15: rep(5, disp.rows * ch, disp.cols * cw); break;      // display, pixels
+    case 16: rep(6, ch, cw); break;                              // cell size, pixels
+    case 18: rep(8, size_.rows, size_.cols); break;              // text area, cells
+    case 19: rep(9, disp.rows, disp.cols); break;                // display, cells
+    case 20: reply("\x1b]L" + title_for_report(icon_title_) + "\x1b\\"); break;   // icon label
+    case 21: reply("\x1b]l" + title_for_report(window_title_) + "\x1b\\"); break; // window title
+    case 22: { // push title(s): 0 both, 1 icon, 2 window (xterm xtermPushTitle)
+        const int which = param_raw(p, 1, 0);
+        TitleEntry e;
+        if (which != 2) e.icon = icon_title_;
+        if (which != 1) e.window = window_title_;
+        if (title_stack_.size() >= 10) title_stack_.erase(title_stack_.begin());
+        title_stack_.push_back(std::move(e));
+        break;
+    }
+    case 23: { // pop title(s); a half not saved comes from deeper entries
+        const int which = param_raw(p, 1, 0);
+        if (title_stack_.empty()) break;
+        TitleEntry e = std::move(title_stack_.back());
+        title_stack_.pop_back();
+        for (auto it = title_stack_.rbegin(); it != title_stack_.rend() && (!e.icon || !e.window); ++it) {
+            if (!e.icon && it->icon) e.icon = it->icon;
+            if (!e.window && it->window) e.window = it->window;
+        }
+        if (which != 2 && e.icon) icon_title_ = *e.icon;
+        if (which != 1 && e.window) set_window_title(*e.window);
+        break;
+    }
+    default:
+        if (op >= 24) resize_to(size_.cols, op); // DECSLPP: lines per page
+        break;
+    }
+}
+
+void Screen::set_window_title(std::string t) {
+    window_title_ = std::move(t);
+    if (pending_) pending_->emplace_back(SetTitle{window_title_});
 }
 
 // Kitty keyboard protocol flag management. The private marker selects the op:
@@ -1600,98 +2045,153 @@ void Screen::kitty_keyboard(const vt::CsiDispatch &d) {
 // DECSTR (CSI ! p): soft reset. Restores the ANSI/DEC state a well-behaved app
 // expects at startup WITHOUT clearing the screen (that's RIS's job): SGR pen,
 // cursor modes, scroll region, cursor shape, saved cursor, and kitty flags.
+// DECSTR (CSI ! p), as xterm's ReallyReset(soft): keeps the screen; resets
+// the pen, IRM, DECOM, margins, DECCKM/DECKPAM/KAM, charsets, DECSCA, the
+// cursor shape and visibility, then saves the cursor at home.
 void Screen::soft_reset() {
     pen_ = Pen{};
-    saved_pen_ = Pen{};
     cursor_shown_ = true;
     cursor_style_ = {};
     autowrap_ = true;
-    origin_mode_ = false; // DECOM is in DECSTR's reset list
+    reverse_wrap_ = reverse_wrap_ext_ = false;
+    insert_mode_ = false;
+    origin_mode_ = false;
     app_cursor_keys_ = false;
     app_keypad_ = false;
     charset_g0_ = charset_g1_ = Charset::Ascii;
     charset_use_g1_ = false;
+    protect_kind_ = Protect::off;
+    pen_.attr &= ~(Attr::DecProtect | Attr::IsoProtect);
     scroll_top_ = 0;
     scroll_bottom_ = size_.rows - 1;
     scroll_left_ = 0;
     scroll_right_ = size_.cols - 1;
     lr_margins_ = false;
-    saved_cursor_ = Pos{};
     kitty_stack_.assign(1, 0);
     wrap_pending_ = false;
+    save_cursor();
+    saved_[on_alt_ ? 1 : 0].pos = Pos{};
     touch();
 }
 
-// DEC rectangular area ops. Coordinates are 1-based inclusive; a 0 or absent
-// value means the corresponding screen edge.
-void Screen::fill_rect(int top, int left, int bottom, int right, char32_t cp) {
-    const int t = std::clamp((top ? top : 1) - 1, 0, size_.rows - 1);
-    const int l = std::clamp((left ? left : 1) - 1, 0, size_.cols - 1);
-    const int b = std::clamp((bottom ? bottom : size_.rows) - 1, 0, size_.rows - 1);
-    const int r = std::clamp((right ? right : size_.cols) - 1, 0, size_.cols - 1);
-    if (t > b || l > r) return;
-    const std::uint8_t w = static_cast<std::uint8_t>(char_width(cp) == 0 ? 1 : char_width(cp));
-    for (int row = t; row <= b; ++row)
-        for (int col = l; col <= r; ++col)
-            at(Row{row}, Col{col}) = Cell{cp, pen_, w, 0, 0};
-    touch();
-}
-
-// DECCARA / DECRARA: apply (or, for reverse=true, toggle) a set of SGR
-// character attributes over a rectangle, leaving the glyphs untouched. Only the
-// on/off boolean attributes are meaningful here (colour SGRs are ignored, per
-// the DEC spec's "selected character attributes").
-void Screen::change_rect_attrs(int top, int left, int bottom, int right,
-                               std::span<const int> attrs, bool reverse) {
-    const int t = std::clamp((top ? top : 1) - 1, 0, size_.rows - 1);
-    const int l = std::clamp((left ? left : 1) - 1, 0, size_.cols - 1);
-    const int b = std::clamp((bottom ? bottom : size_.rows) - 1, 0, size_.rows - 1);
-    const int r = std::clamp((right ? right : size_.cols) - 1, 0, size_.cols - 1);
-    if (t > b || l > r) return;
-
-    // Map an SGR code to its Attr bit (0 = not an attribute we toggle).
-    const auto bit = [](int code) -> Attr {
-        switch (code) {
-        case 1: return Attr::Bold;
-        case 4: return Attr::Underline;
-        case 5: return Attr::Blink;
-        case 7: return Attr::Reverse;
-        case 8: return Attr::Hidden;
-        case 9: return Attr::Strike;
-        default: return Attr::None;
-        }
+// --- DEC rectangular area operations (VT420), as xterm screen.c ----------
+//
+// A rectangle arrives as 1-based Pt;Pl;Pb;Pr. Absent/0 values default to the
+// page edges; in origin mode the coordinates are relative to the margins and
+// clamped to them (xterm xtermParseRect / limitedParseRow/Col). Returns the
+// 0-based inclusive box, or nullopt if empty (xterm validRect).
+std::optional<Screen::Rect> Screen::parse_rect(std::span<const int> p, std::size_t at) const {
+    const int min_row = origin_mode_ ? scroll_top_ : 0;
+    const int max_row = origin_mode_ ? scroll_bottom_ : size_.rows - 1;
+    const int min_col = origin_mode_ ? margin_left() : 0;
+    const int max_col = origin_mode_ ? margin_right() : size_.cols - 1;
+    const auto get = [&](std::size_t i, int dft_1based, bool is_row) {
+        const int v = (at + i < p.size() && p[at + i] > 0) ? p[at + i] : -1;
+        int x = v < 0 ? dft_1based - 1 : v - 1 + (origin_mode_ ? (is_row ? scroll_top_ : margin_left()) : 0);
+        return is_row ? std::clamp(x, min_row, max_row) : std::clamp(x, min_col, max_col);
     };
-    // Which attributes this call touches, and whether it SETS or CLEARS them.
-    // DECCARA takes SGR codes: 0 means "clear the listed attributes" (and with
-    // no parameters at all, clear everything). ORing the mask for a 0 — which
-    // is what this used to do — turned "reset the rectangle" into "set every
-    // attribute in the rectangle", the exact opposite.
-    constexpr Attr kAll = Attr::Bold | Attr::Underline | Attr::Blink | Attr::Reverse |
-                          Attr::Hidden | Attr::Strike;
-    Attr mask = Attr::None;
-    bool clear = false;
-    if (attrs.empty()) {
-        mask = kAll;
-        clear = true;
-    } else {
-        for (int code : attrs) {
-            if (code == 0) {
-                // A bare 0 resets everything; 0 alongside other codes still
-                // means this call is a clear.
-                mask |= kAll;
-                clear = true;
-            } else {
-                mask |= bit(code);
-            }
+    Rect r{get(0, min_row + 1, true), get(1, min_col + 1, false), get(2, max_row + 1, true),
+           get(3, max_col + 1, false)};
+    if (r.top > r.bottom || r.left > r.right) return std::nullopt;
+    return r;
+}
+
+// DECFRA / DECERA (xterm ScrnFillRectangle): every cell takes `cp` and the
+// current rendition (colours included); a wide glyph cut by an edge is
+// blanked whole. DECERA honours ISO protection (plain erase).
+void Screen::fill_rect(const Rect &rc, char32_t cp, bool erase) {
+    const Attr guard = erase ? erase_guard(false) : Attr::None;
+    Pen pen = pen_;
+    pen.attr &= ~(Attr::DecProtect | Attr::IsoProtect);
+    for (int row = rc.top; row <= rc.bottom; ++row) {
+        stamp(row);
+        clean_wide_at(Row{row}, rc.left);
+        clean_wide_at(Row{row}, rc.right);
+        for (int col = rc.left; col <= rc.right; ++col) {
+            Cell &c = at(Row{row}, Col{col});
+            if (guard != Attr::None && (c.pen.attr & guard) != Attr::None) continue;
+            c = Cell{cp, erase ? blank_cell().pen : pen, 1, 0, 0};
         }
     }
+    touch();
+}
 
-    for (int row = t; row <= b; ++row) {
+// DECSERA (xterm ScrnWipeRectangle): blank, keeping DEC-protected cells only
+// (unlike DECSED/DECSEL, xterm's DECSERA ignores ISO protection).
+void Screen::selective_erase_rect(const Rect &rc) {
+    for (int row = rc.top; row <= rc.bottom; ++row) erase_span(row, rc.left, rc.right + 1, Attr::DecProtect);
+    touch();
+}
+
+// DECCRA (xterm ScrnCopyRectangle): copy through a buffer (so overlapping
+// source and destination work), clipped to the page (or margins in DECOM).
+void Screen::copy_rect(const Rect &src, std::span<const int> p) {
+    // Destination is Pdt;Pdl only (xterm parses just 2 params here; Pdp, the
+    // page, follows and is ignored), so take a 2-element view.
+    const std::span<const int> dst_p = p.size() > 5 ? p.subspan(5, std::min<std::size_t>(2, p.size() - 5)) : std::span<const int>{};
+    const auto dst0 = parse_rect(dst_p, 0);
+    if (!dst0) return;
+    const int h = src.bottom - src.top + 1, w = src.right - src.left + 1;
+    std::vector<Cell> buf;
+    buf.reserve(static_cast<std::size_t>(h) * static_cast<std::size_t>(w));
+    for (int r = src.top; r <= src.bottom; ++r)
+        for (int c = src.left; c <= src.right; ++c) buf.push_back(at(Row{r}, Col{c}));
+    const int max_row = origin_mode_ ? scroll_bottom_ : size_.rows - 1;
+    const int max_col = origin_mode_ ? margin_right() : size_.cols - 1;
+    for (int j = 0; j < h; ++j) {
+        const int r = dst0->top + j;
+        if (r > max_row) break;
+        stamp(r);
+        for (int k = 0; k < w; ++k) {
+            const int c = dst0->left + k;
+            if (c > max_col) break;
+            clean_wide_at(Row{r}, c);
+            at(Row{r}, Col{c}) = buf[static_cast<std::size_t>(j * w + k)];
+        }
+    }
+    touch();
+}
+
+// DECCARA / DECRARA (xterm ScrnMarkRectangle): set/clear (or toggle) the
+// rendition bits named by SGR codes 0,1,4,5,7,8 (+22..28 to clear), either
+// over the exact box (DECSACE 2) or the character STREAM from the top-left to
+// the bottom-right corner (DECSACE 0/1, the default).
+void Screen::mark_rect(const Rect &rc, std::span<const int> sgr, bool reverse) {
+    constexpr Attr kMask = Attr::Bold | Attr::Underline | Attr::Blink | Attr::Reverse;
+    const auto apply = [&](Attr a) {
+        if (sgr.empty()) return reverse ? a ^ kMask : a & ~kMask;
+        for (int code : sgr) {
+            Attr bit = Attr::None;
+            bool clr = false;
+            switch (code) {
+            case 0: bit = kMask; clr = true; break;
+            case 1: bit = Attr::Bold; break;
+            case 4: bit = Attr::Underline; break;
+            case 5: bit = Attr::Blink; break;
+            case 7: bit = Attr::Reverse; break;
+            case 8: bit = Attr::Hidden; break;
+            case 22: if (!reverse) { bit = Attr::Bold | Attr::Faint; clr = true; } break;
+            case 24: if (!reverse) { bit = Attr::Underline; clr = true; } break;
+            case 25: if (!reverse) { bit = Attr::Blink; clr = true; } break;
+            case 27: if (!reverse) { bit = Attr::Reverse; clr = true; } break;
+            case 28: if (!reverse) { bit = Attr::Hidden; clr = true; } break;
+            default: break;
+            }
+            if (bit == Attr::None) continue;
+            if (reverse) a ^= bit;
+            else if (clr) a &= ~bit;
+            else a |= bit;
+        }
+        return a;
+    };
+    const bool exact = decsace_ == 2;
+    for (int row = rc.top; row <= rc.bottom; ++row) {
+        const int l = (exact || row == rc.top) ? rc.left : 0;
+        const int r = (exact || row == rc.bottom) ? rc.right : size_.cols - 1;
+        stamp(row);
         for (int col = l; col <= r; ++col) {
-            Cell &cell = at(Row{row}, Col{col});
-            if (reverse) cell.pen.attr ^= mask;      // DECRARA toggles
-            else if (clear) cell.pen.attr &= ~mask;  // DECCARA with 0 / no params
-            else cell.pen.attr |= mask;              // DECCARA sets
+            Cell &c = at(Row{row}, Col{col});
+            c.pen.attr = apply(c.pen.attr);
         }
     }
     touch();
@@ -1700,18 +2200,17 @@ void Screen::change_rect_attrs(int top, int left, int bottom, int right,
 void Screen::enter_alt_screen() {
     if (on_alt_) return;
     // O(1) buffer swap: move the primary (grid + scrollback) into alt_ring_ and
-    // bring in a blank alt buffer — no per-cell copy. std::swap on RowRing is a
-    // handful of vector swaps. The primary is preserved intact for leave().
-    saved_primary_cursor_ = cursor_;
+    // bring in the alt buffer. As in xterm (ToAlternate/SwitchBufs), the alt
+    // buffer keeps whatever it held last time (47/1047 don't clear on entry;
+    // 1049 clears explicitly), the cursor does NOT move, and the margins are
+    // shared between the buffers.
     std::swap(ring_, alt_ring_);
-    // Bring the alt buffer up as a blank grid at the CURRENT dims (reset reuses
-    // the existing allocation; cap is tiny — rows, no scrollback).
-    ring_.reset(size_.rows, size_.cols, /*scroll=*/0, blank_cell());
-    cursor_ = Pos{};
-    scroll_offset_ = 0;                  // alt screen has no scrollback
-    scroll_top_ = 0;
-    scroll_bottom_ = size_.rows - 1;
+    if (ring_.rows() != size_.rows || ring_.cols() != size_.cols || !alt_used_)
+        ring_.reset(size_.rows, size_.cols, /*scroll=*/0, blank_cell());
+    alt_used_ = true;
+    scroll_offset_ = 0; // alt screen has no scrollback
     on_alt_ = true;
+    clamp_cursor();
     stamp_all();
     touch();
 }
@@ -1731,7 +2230,6 @@ void Screen::leave_alt_screen() {
         reflow(old, cur);
         size_ = cur;
     }
-    cursor_ = saved_primary_cursor_;
     on_alt_ = false;
     clamp_cursor();
     stamp_all();
@@ -1745,128 +2243,232 @@ void Screen::move_cursor_abs(Row r, Col c) {
     touch();
 }
 
+// xterm CursorDown / CursorUp: stop at the region's edge unless the cursor
+// starts beyond it (then the screen edge). CNL/CPL add a carriage return.
 void Screen::move_cursor_vert(std::int32_t delta, bool to_first_col) {
-    // CUU/CUD/CNL/CPL stop at the scroll region's edge when the cursor starts
-    // INSIDE it (DEC STD 070). A cursor already outside the region is bounded
-    // by the screen instead, so a region can never trap it.
     const std::int32_t r = cursor_.row.get();
-    const bool inside = r >= scroll_top_ && r <= scroll_bottom_;
-    const std::int32_t lo = inside ? scroll_top_ : 0;
-    const std::int32_t hi = inside ? scroll_bottom_ : size_.rows - 1;
+    std::int32_t next = r + delta;
+    if (delta > 0) {
+        const std::int32_t max = r > scroll_bottom_ ? size_.rows - 1 : scroll_bottom_;
+        next = std::min(next, max);
+    } else {
+        const std::int32_t min = r < scroll_top_ ? 0 : scroll_top_;
+        next = std::max(next, min);
+    }
+    cursor_.row = Row{std::clamp(next, 0, size_.rows - 1)};
     wrap_pending_ = false;
-    cursor_.row = Row{std::clamp(r + delta, lo, hi)};
-    if (to_first_col) cursor_.col = Col{inside ? margin_left() : 0};
+    if (to_first_col) carriage_return();
     touch();
 }
 
+// xterm CursorForward: bounded by the right margin under DECLRMM unless the
+// cursor is already past it; by the line's last column otherwise.
 void Screen::move_cursor_horiz(std::int32_t delta) {
-    // CUF/CUB are bounded by the left/right margins when the cursor is within
-    // them, and by the screen otherwise.
     const std::int32_t c = cursor_.col.get();
-    const bool inside = c >= margin_left() && c <= margin_right();
-    const std::int32_t lo = inside ? margin_left() : 0;
-    const std::int32_t hi = inside ? margin_right() : size_.cols - 1;
+    std::int32_t max = size_.cols - 1;
+    if (lr_margins_) {
+        max = scroll_right_;
+        if (c > max) max = size_.cols - 1;
+    } else if (line_attr(cursor_.row.get()) != LineAttr::normal) {
+        max = size_.cols / 2 - 1;  // double-width line
+    }
+    cursor_.col = Col{std::clamp(c + delta, 0, max)};
     wrap_pending_ = false;
-    cursor_.col = Col{std::clamp(c + delta, lo, hi)};
     touch();
 }
 
-void Screen::move_cursor_origin(Row r, Col c) {
-    if (!origin_mode_) {
-        move_cursor_abs(r, c);
+// xterm CursorSet: (row, col) are 0-based and, in origin mode, relative to
+// the margins, which then also bound the cursor.
+void Screen::cursor_set(std::int32_t row, std::int32_t col) {
+    std::int32_t max_col = size_.cols - 1, max_row = size_.rows - 1;
+    if (origin_mode_) {
+        col += margin_left_abs();
+        max_col = margin_right_abs();
+        row += scroll_top_;
+        max_row = scroll_bottom_;
+    }
+    cursor_.col = Col{std::clamp(col, 0, max_col)};
+    cursor_.row = Row{std::clamp(row, 0, max_row)};
+    wrap_pending_ = false;
+    touch();
+}
+
+// xterm CursorRow / CursorCol: the cursor as CursorSet would take it back.
+std::int32_t Screen::cursor_row_rel() const noexcept {
+    return cursor_.row.get() - (origin_mode_ ? scroll_top_ : 0);
+}
+std::int32_t Screen::cursor_col_rel() const noexcept {
+    return cursor_.col.get() - (origin_mode_ ? margin_left_abs() : 0);
+}
+
+void Screen::move_cursor_origin(Row r, Col c) { cursor_set(r.get(), c.get()); }
+
+// Blank [c0, c1) of a live row, skipping cells guarded under `guard` (the
+// protection attr bits that make a cell survive this erase). Fast span path
+// when nothing on screen is protected.
+void Screen::erase_span(std::int32_t r, std::int32_t c0, std::int32_t c1, Attr guard) {
+    c0 = std::max(c0, 0);
+    c1 = std::min(c1, size_.cols);
+    if (c0 >= c1) return;
+    stamp(r);
+    if (guard == Attr::None || !any_protected_) {
+        ring_.blank_view_span(r, c0, c1, blank_cell());
         return;
     }
-    // Origin mode: (0,0) is the top-left of the scroll region / left margin,
-    // and the cursor is clamped INSIDE the region rather than to the screen.
+    const Cell b = blank_cell();
+    for (std::int32_t c = c0; c < c1; ++c) {
+        Cell &cell = at(Row{r}, Col{c});
+        if ((cell.pen.attr & guard) != Attr::None) continue;
+        clean_wide_at(Row{r}, c);
+        cell = b;
+    }
+}
+
+// Which protection survives an erase. Plain erases (ED/EL/ECH/DECERA...)
+// honour ISO protection only, and only while ISO protection is the selected
+// kind (xterm: DECSCA after SPA turns ISO protection off for them); the
+// selective erases (DECSED/DECSEL/DECSERA) honour DEC protection only.
+Attr Screen::erase_guard(bool selective) const noexcept {
+    // xterm keeps ISO protection in force for DECSED/DECSEL too, for
+    // backward compatibility (esctest records it as an xterm "known bug").
+    if (selective) return Attr::DecProtect | (protect_kind_ == Protect::iso ? Attr::IsoProtect : Attr::None);
+    return protect_kind_ == Protect::iso ? Attr::IsoProtect : Attr::None;
+}
+
+void Screen::erase_in_line(int mode, bool selective) {
+    const std::int32_t r = cursor_.row.get();
+    const Attr g = erase_guard(selective);
+    switch (mode) {
+    case 0: // cursor to end of line
+        erase_span(r, cursor_.col.get(), size_.cols, g);
+        // The row's tail is now blank, so it can't continue onto the next
+        // row. Shells redraw prompts with CR + EL over rows they filled.
+        if (!wrap_pending_) set_wrapped(r, false);
+        break;
+    case 1: erase_span(r, 0, cursor_.col.get() + 1, g); break; // start to cursor
+    case 2: // whole line
+        erase_span(r, 0, size_.cols, g);
+        set_wrapped(r, false); // an erased line no longer soft-wraps
+        break;
+    default: return;
+    }
     wrap_pending_ = false;
-    cursor_.row = Row{std::clamp(scroll_top_ + r.get(), scroll_top_, scroll_bottom_)};
-    cursor_.col = Col{std::clamp(margin_left() + c.get(), margin_left(), margin_right())};
     touch();
 }
 
-void Screen::erase_in_line(int mode) {
-    const Row r = cursor_.row;
-    const Cell b = blank_cell();
-    switch (mode) {
-    case 0: // cursor to end of line
-        stamp(r.get());
-        ring_.blank_view_span(r.get(), cursor_.col.get(), size_.cols, b);
-        // The row's tail is now blank, so it can't continue onto the next
-        // row. Shells redraw prompts with CR + EL over rows they filled.
-        if (!wrap_pending_) set_wrapped(r.get(), false);
-        break;
-    case 1: // start of line to cursor
-        stamp(r.get());
-        ring_.blank_view_span(r.get(), 0, cursor_.col.get() + 1, b);
-        break;
-    case 2: // whole line
-        stamp(r.get());
-        ring_.blank_view_span(r.get(), 0, size_.cols, b);
-        set_wrapped(r.get(), false); // an erased line no longer soft-wraps
-        break;
-    default: break;
-    }
-    touch();
-}
-void Screen::erase_in_display(int mode) {
-    const Cell b = blank_cell();
+void Screen::erase_in_display(int mode, bool selective) {
+    const Attr g = erase_guard(selective);
+    const bool fast = g == Attr::None || !any_protected_;
+    // xterm: ED 0 from home, or ED 1 from the last cell, is ED 2.
+    if (mode == 0 && cursor_.row.get() == 0 && cursor_.col.get() == 0) mode = 2;
+    if (mode == 1 && cursor_.row.get() == size_.rows - 1 && cursor_.col.get() == size_.cols - 1) mode = 2;
     switch (mode) {
     case 0: // cursor to end of screen
-        erase_in_line(0);
+        erase_in_line(0, selective);
         for (std::int32_t rr = cursor_.row.get() + 1; rr < size_.rows; ++rr) {
-            stamp(rr);
-            ring_.blank_view_span(rr, 0, size_.cols, b);
+            erase_span(rr, 0, size_.cols, g);
             ring_.set_view_wrapped(rr, false);
         }
         break;
     case 1: // start of screen to cursor
         for (std::int32_t rr = 0; rr < cursor_.row.get(); ++rr) {
-            stamp(rr);
-            ring_.blank_view_span(rr, 0, size_.cols, b);
+            erase_span(rr, 0, size_.cols, g);
             ring_.set_view_wrapped(rr, false);
         }
-        erase_in_line(1);
+        erase_in_line(1, selective);
         break;
     case 2: // entire screen
-    case 3:
-        for (std::int32_t r = 0; r < size_.rows; ++r) {
-            ring_.blank_view_row(r, b);
-            ring_.set_view_wrapped(r, false);
+        if (fast) {
+            const Cell b = blank_cell();
+            for (std::int32_t r = 0; r < size_.rows; ++r) {
+                ring_.blank_view_row(r, b);
+                ring_.set_view_wrapped(r, false);
+            }
+            graphics_.clear(); // clearing the screen removes inline images too
+            stamp_all();
+        } else {
+            for (std::int32_t r = 0; r < size_.rows; ++r) erase_span(r, 0, size_.cols, g);
         }
-        graphics_.clear(); // clearing the screen removes inline images too
+        break;
+    case 3: // xterm "erase saved lines": the scrollback only; the screen stays
+        // (`clear` sends ED 2 then ED 3). On the alternate screen the saved
+        // lines are the primary's, which live in the log.
+        if (selective) break;
+        if (!on_alt_) ring_.reset_scrollback();
+        log_.clear();
+        scroll_offset_ = 0;
         stamp_all();
         break;
-    default: break;
+    default: return;
     }
+    wrap_pending_ = false;
     touch();
 }
 
 void Screen::csi(const vt::CsiDispatch &d) {
     const auto p = d.params;
+    // DECSCL: a terminal set to a lower conformance level ignores the
+    // controls that level lacks (xterm gates these on vtXX_level). Off the
+    // hot path: the default level is 5, and plain CSIs never take this branch.
+    if (decscl_level_ < 4) [[unlikely]] {
+        const std::string_view I = d.intermediates;
+        const bool vt420 = (I == "$" && (d.final == 'x' || d.final == 'z' || d.final == '{' || d.final == 'v' ||
+                                          d.final == 'r' || d.final == 't')) ||
+                           (I == "*" && (d.final == 'x' || d.final == 'y' || d.final == '|')) ||
+                           (I == "'" && (d.final == '}' || d.final == '~')) ||
+                           (I.empty() && !d.private_marker && d.final == 's' && lr_margins_);
+        if (vt420) return;
+        if (decscl_level_ < 3 && I == "$" && d.final == 'p') return; // DECRQM
+    }
     switch (d.final) {
     case 'A': move_cursor_vert(-param_or(p, 0, 1), false); break;             // CUU
     case 'B': move_cursor_vert(param_or(p, 0, 1), false); break;              // CUD
     case 'C': move_cursor_horiz(param_or(p, 0, 1)); break;                    // CUF
-    case 'D': move_cursor_horiz(-param_or(p, 0, 1)); break;                   // CUB
+    case 'D': cursor_back(param_or(p, 0, 1)); break;                          // CUB (reverse-wraps)
     case 'E': move_cursor_vert(param_or(p, 0, 1), true); break;               // CNL
     case 'F': move_cursor_vert(-param_or(p, 0, 1), true); break;              // CPL
-    case 'G': move_cursor_abs(cursor_.row, Col{param_or(p, 0, 1) - 1}); break;      // CHA
-    case 'H':
-    case 'f': // CUP (1-based params)
-        move_cursor_origin(Row{param_or(p, 0, 1) - 1}, Col{param_or(p, 1, 1) - 1});
+    // Absolute/relative positioning all go through cursor_set (xterm
+    // CursorSet): coordinates are relative to the margins in origin mode,
+    // and the cursor is clamped to them there, to the screen otherwise.
+    case 'G':                                                                 // CHA
+    case '`':                                                                 // HPA
+        cursor_set(cursor_row_rel(), param_or(p, 0, 1) - 1);
         break;
-    case 'J': erase_in_display(param_raw(p, 0, 0)); break; // ED
-    case 'K': erase_in_line(param_raw(p, 0, 0)); break;    // EL
+    case 'a': cursor_set(cursor_row_rel(), cursor_col_rel() + param_or(p, 0, 1)); break; // HPR
+    case 'd': cursor_set(param_or(p, 0, 1) - 1, cursor_col_rel()); break;     // VPA
+    case 'e': cursor_set(cursor_row_rel() + param_or(p, 0, 1), cursor_col_rel()); break; // VPR
+    case 'H':
+    case 'f': // CUP / HVP
+        cursor_set(param_or(p, 0, 1) - 1, param_or(p, 1, 1) - 1);
+        break;
+    case 'J': erase_in_display(param_raw(p, 0, 0), d.private_marker && d.marker == '?'); break; // ED / DECSED
+    case 'K': erase_in_line(param_raw(p, 0, 0), d.private_marker && d.marker == '?'); break;    // EL / DECSEL
     case 'L': insert_lines(param_or(p, 0, 1)); break;      // IL
     case 'M': delete_lines(param_or(p, 0, 1)); break;      // DL
     case '@': insert_chars(param_or(p, 0, 1)); break;      // ICH
     case 'P': delete_chars(param_or(p, 0, 1)); break;      // DCH
     case 'X': erase_chars(param_or(p, 0, 1)); break;       // ECH
-    case 'S': scroll_up(param_or(p, 0, 1)); break;         // SU
-    case 'T': scroll_down(param_or(p, 0, 1)); break;       // SD
+    case 'S': // SU, or XTSMGRAPHICS (CSI ? Pi;Pa;Pv S) which toe doesn't do
+        if (!d.private_marker && d.intermediates.empty()) scroll_up(param_or(p, 0, 1));
+        break;
     case 'I': cursor_tab(param_or(p, 0, 1)); break;        // CHT
     case 'Z': cursor_back_tab(param_or(p, 0, 1)); break;   // CBT
     case 'g': clear_tab_stop(param_raw(p, 0, 0)); break;   // TBC
+    case 'm':
+        if (d.intermediates.empty() && !d.private_marker) apply_sgr(p, d.sub); // SGR
+        break;
+    default:
+        csi_cold(d); // the rarely used controls, out of line: keeps this frame small
+        break;
+    }
+}
+
+// The less frequent CSI controls (reports, rectangles, modes, window ops).
+// Out of line so csi()'s hot cases (cursor motion, SGR, erase) don't pay for
+// their stack frame.
+[[gnu::noinline]] void Screen::csi_cold(const vt::CsiDispatch &d) {
+    const auto p = d.params;
+    switch (d.final) {
     case 'b': { // REP — repeat the last printed char Ps times
         if (last_char_ != 0) {
             int n = param_or(p, 0, 1);
@@ -1875,70 +2477,124 @@ void Screen::csi(const vt::CsiDispatch &d) {
         }
         break;
     }
-    case 'x': // DECFRA — fill rectangle with a character: CSI Pch;t;l;b;r $ x
-        if (d.intermediates.size() == 1 && d.intermediates[0] == '$') {
-            fill_rect(param_raw(p, 1, 1), param_raw(p, 2, 1), param_raw(p, 3, 0),
-                      param_raw(p, 4, 0), static_cast<char32_t>(param_raw(p, 0, 32)));
+    case 'x':
+        if (d.intermediates == "$") { // DECFRA: CSI Pch;Pt;Pl;Pb;Pr $ x
+            // Pch defaults to SPACE; DEC allows GL/GR (32..126, 160..255),
+            // xterm also any printable Unicode (width > 0).
+            const int ch = param_or(p, 0, ' ') <= 0 ? ' ' : param_or(p, 0, ' ');
+            const bool latin1 = (ch >= 32 && ch <= 126) || (ch >= 160 && ch <= 255);
+            if (latin1 || (ch >= 256 && ch <= 0x10FFFF && char_width(static_cast<char32_t>(ch)) > 0))
+                if (auto rc = parse_rect(p, 1)) fill_rect(*rc, static_cast<char32_t>(ch), false);
+        } else if (d.intermediates == "*") { // DECSACE: CSI Ps * x
+            decsace_ = param_raw(p, 0, 0);
         }
         break;
-    case 'z': // DECERA — erase rectangle to blanks: CSI t;l;b;r $ z
-        if (d.intermediates.size() == 1 && d.intermediates[0] == '$') {
-            fill_rect(param_raw(p, 0, 1), param_raw(p, 1, 1), param_raw(p, 2, 0),
-                      param_raw(p, 3, 0), U' ');
+    case 'z':
+        if (d.intermediates == "$") { // DECERA: CSI Pt;Pl;Pb;Pr $ z
+            if (auto rc = parse_rect(p, 0)) fill_rect(*rc, U' ', true);
         }
         break;
-    case 'y': // DECRQCRA — report a rectangle's checksum: CSI Pid;Pp;t;l;b;r * y
-        if (d.intermediates.size() == 1 && d.intermediates[0] == '*') {
+    case '{':
+        if (d.intermediates == "$") { // DECSERA
+            if (auto rc = parse_rect(p, 0)) selective_erase_rect(*rc);
+        } else if (d.intermediates == "#") { // XTPUSHSGR
+            if (sgr_stack_.size() < 10) sgr_stack_.push_back(pen_);
+        }
+        break;
+    case '}':
+        if (d.intermediates == "'") column_scroll(param_or(p, 0, 1), false, cursor_.col.get()); // DECIC
+        else if (d.intermediates == "#" && !sgr_stack_.empty()) { // XTPOPSGR
+            pen_ = sgr_stack_.back();
+            sgr_stack_.pop_back();
+        }
+        break;
+    case '~':
+        if (d.intermediates == "'") column_scroll(param_or(p, 0, 1), true, cursor_.col.get()); // DECDC
+        break;
+    case 'v':
+        if (d.intermediates == "$") { // DECCRA: Pts;Pls;Pbs;Prs;Pps;Ptd;Pld;Ppd $ v
+            if (auto rc = parse_rect(p, 0)) copy_rect(*rc, p);
+        }
+        break;
+    case '|':
+        if (d.intermediates == "#") { // XTREPORTSGR: the SGR common to a rect
+            if (auto rc = parse_rect(p, 0)) reply(report_sgr(*rc));
+        } else if (d.intermediates == "*") { // DECSNLS: lines per screen
+            const int n = param_raw(p, 0, 0);
+            if (n >= 1 && n <= 255 && n != size_.rows)
+                request_resize(Extent{size_.cols, n});
+        } else if (d.intermediates == "$" && decscl_level_ >= 3) { // DECSCPP: 80 / 132 columns
+            const int n = param_raw(p, 0, 0);
+            const int cols = (n == 0 || n == 80) ? 80 : n == 132 ? 132 : -1;
+            if (cols > 0) {
+                deccolm_ = cols == 132;
+                if (cursor_.col.get() + 1 > cols) cursor_set(cursor_row_rel(), cols - 1);
+                if (cols != size_.cols) request_resize(Extent{cols, size_.rows});
+            }
+        }
+        break;
+    case 'y': // DECRQCRA: CSI Pid;Pp;Pt;Pl;Pb;Pr * y  (xterm xtermCheckRect)
+        if (d.intermediates == "#") { // XTCHECKSUM: select checksum extension bits
+            checksum_ext_ = param_raw(p, 0, 0);
+            break;
+        }
+        if (d.intermediates == "*") {
+            // checksum_ext_ bits (xterm checksumExtension): 0 don't negate,
+            // 1 omit attributes, 2 don't trim blanks, 3 skip undrawn cells,
+            // 4 full Unicode values + combining marks. 0 = DEC VT520 behaviour.
+            const bool positive = checksum_ext_ & 1, no_attrs = checksum_ext_ & 2;
             const int pid = param_raw(p, 0, 0);
-            // param 1 is the page (ignored, single page). Rect is params 2..5.
-            const int t = std::clamp((param_raw(p, 2, 1) ? param_raw(p, 2, 1) : 1) - 1, 0,
-                                     size_.rows - 1);
-            const int l = std::clamp((param_raw(p, 3, 1) ? param_raw(p, 3, 1) : 1) - 1, 0,
-                                     size_.cols - 1);
-            const int b = std::clamp((param_raw(p, 4, 0) ? param_raw(p, 4, 0) : size_.rows) - 1,
-                                     0, size_.rows - 1);
-            const int r = std::clamp((param_raw(p, 5, 0) ? param_raw(p, 5, 0) : size_.cols) - 1,
-                                     0, size_.cols - 1);
-            std::uint16_t sum = 0;
-            for (int row = t; row <= b; ++row)
-                for (int col = l; col <= r; ++col) {
-                    const char32_t cp = at(Row{row}, Col{col}).cp;
-                    sum = static_cast<std::uint16_t>(sum + (cp ? cp : U' '));
+            // Pp (page) is ignored; the rectangle is params 2..5 and follows
+            // DECOM like every rectangle op.
+            const std::span<const int> rp = p.size() > 2 ? p.subspan(2) : std::span<const int>{};
+            int total = 0;
+            if (auto rc = parse_rect(rp, 0)) {
+                for (int row = rc->top; row <= rc->bottom; ++row) {
+                    for (int col = rc->left; col <= rc->right; ++col) {
+                        const Cell &c = at(Row{row}, Col{col});
+                        if (c.spacer()) continue; // the right half of a wide glyph
+                        const Attr a = c.pen.attr;
+                        int ch = static_cast<int>(c.cp ? c.cp : U' ');
+                        if (!no_attrs) {
+                            if (has(a, Attr::DecProtect) || has(a, Attr::IsoProtect)) ch += 0x4;
+                            if (has(a, Attr::Hidden)) ch += 0x8;
+                            if (has(a, Attr::Underline)) ch += 0x10;
+                            if (has(a, Attr::Reverse)) ch += 0x20;
+                            if (has(a, Attr::Blink)) ch += 0x40;
+                            if (has(a, Attr::Bold)) ch += 0x80;
+                        }
+                        total += ch;
+                        if (checksum_ext_ & 16)
+                            for (char32_t m : marks_of(c)) total += static_cast<int>(m);
+                    }
                 }
-            // DEC reports the negation of the sum, as 4 uppercase hex digits.
-            const std::uint16_t chk = static_cast<std::uint16_t>(-static_cast<int>(sum));
+            }
+            const auto chk = static_cast<std::uint16_t>(positive ? total : -total);
             char buf[32];
             std::snprintf(buf, sizeof buf, "\x1bP%d!~%04X\x1b\\", pid, chk);
             reply(buf);
         }
         break;
-    case 'd': // VPA — row only, so pass the current column through unchanged.
-        if (origin_mode_) {
-            wrap_pending_ = false;
-            cursor_.row = Row{std::clamp(scroll_top_ + param_or(p, 0, 1) - 1,
-                                         scroll_top_, scroll_bottom_)};
-            touch();
-        } else {
-            move_cursor_abs(Row{param_or(p, 0, 1) - 1}, cursor_.col);
-        }
-        break;
-    case 'r': // DECSTBM (set scroll region) or DECCARA (change attrs in rect)
-        if (d.intermediates.size() == 1 && d.intermediates[0] == '$') {
-            // DECCARA: CSI t;l;b;r ; Ps... $ r  -> apply SGR attrs to a rect.
-            change_rect_attrs(param_raw(p, 0, 1), param_raw(p, 1, 1), param_raw(p, 2, 0),
-                              param_raw(p, 3, 0), p.subspan(std::min<std::size_t>(4, p.size())),
-                              /*reset=*/false);
-        } else if (!d.private_marker) {
-            set_scroll_region(param_raw(p, 0, 0), param_raw(p, 1, 0));
+    case 'r':
+        if (d.intermediates == "$") { // DECCARA: Pt;Pl;Pb;Pr;Ps... $ r
+            if (auto rc = parse_rect(p, 0)) mark_rect(*rc, p.subspan(std::min<std::size_t>(4, p.size())), false);
+        } else if (d.private_marker && d.marker == '?' && d.intermediates.empty()) {
+            for (int m : p) xtrestore(m); // XTRESTORE
+        } else if (!d.private_marker && d.intermediates.empty()) {
+            set_scroll_region(param_raw(p, 0, 0), param_raw(p, 1, 0)); // DECSTBM
         }
         break;
     case 's':
-        if (d.private_marker) break;
+        if (d.private_marker && d.marker == '?' && d.intermediates.empty()) {
+            for (int m : p) xtsave(m); // XTSAVE
+            break;
+        }
+        if (d.private_marker || !d.intermediates.empty()) break;
         if (lr_margins_) {
             // DECSLRM: CSI l ; r s -> set left/right margins (1-based).
             set_lr_margins(param_raw(p, 0, 0), param_raw(p, 1, 0));
-        } else {
-            save_cursor(); // ANSI.SYS save cursor (DECSC alias)
+        } else if (p.empty() || (p.size() == 1 && p[0] <= 0)) {
+            save_cursor(); // SCOSC (only without params, as xterm)
         }
         break;
     case 'u':
@@ -1947,58 +2603,105 @@ void Screen::csi(const vt::CsiDispatch &d) {
             // Kitty keyboard protocol: CSI ? u (query), > u (push), < u (pop),
             // = u (set). The private marker distinguishes these from CSI u.
             kitty_keyboard(d);
+        } else if (!d.private_marker && d.intermediates.empty()) {
+            restore_cursor(); // SCORC
+        }
+        break;
+    case 'h': // SM / DECSET
+    case 'l': // RM / DECRST
+        if (!d.intermediates.empty()) break;
+        if (d.private_marker && d.marker == '?') {
+            for (int m : p) set_private_mode(m, d.final == 'h');
         } else if (!d.private_marker) {
-            restore_cursor(); // ANSI.SYS / DECRC restore cursor
-        }
-        break;
-    case 'h': // SM / DECSET — set mode(s)
-        if (d.private_marker) {
-            for (int m : p) set_private_mode(m, true);
-        }
-        break;
-    case 'l': // RM / DECRST — reset mode(s)
-        if (d.private_marker) {
-            for (int m : p) set_private_mode(m, false);
+            for (int m : p) set_ansi_mode(m, d.final == 'h');
         }
         break;
     case 'c': // Device Attributes
+        if (!d.intermediates.empty()) break;
         if (d.private_marker && d.marker == '>') {
-            // DA2 (secondary): report a VT220-ish terminal, version, keyboard.
-            reply("\x1b[>1;95;0c");
+            // DA2: VT520 (64) at level 5, VT420 (41) at 4, VT320 (24) at 3,
+            // VT220 (1) at 2, as xterm's terminal_id; firmware = xterm patch.
+            static constexpr int kId[] = {1, 1, 1, 24, 41, 64};
+            if (param_raw(p, 0, 0) == 0)
+                reply("\x1b[>" + std::to_string(kId[std::clamp(decscl_level_, 1, 5)]) + ";400;0c");
         } else if (d.private_marker && d.marker == '=') {
-            // DA3 (tertiary): a DECRPTUI unit id, as DCS ! | <hex> ST. The ID
-            // is site-defined; report all-zero like xterm's default rather
-            // than staying silent, since an app may block on the reply.
-            reply("\x1bP!|00000000\x1b\\");
-        } else if (!d.private_marker || d.marker == '?') {
-            // DA1 (primary). fish sends this last as a fence and waits 10s for
-            // the reply; the response must start with '?' and end with 'c'.
-            // \e[?62;...c advertises a VT220 with 132-col, colour, selective
-            // erase, and SIXEL graphics (4) — features we actually implement.
-            reply("\x1b[?62;1;4;6;22c");
+            // DA3: DECRPTUI unit id (site-defined; all zero like xterm)
+            if (param_raw(p, 0, 0) == 0) reply("\x1bP!|00000000\x1b\\");
+        } else if (!d.private_marker && param_raw(p, 0, 0) == 0) {
+            // DA1: the operating level, then ONLY the extensions toe actually
+            // implements (reporting one it lacks makes apps rely on it):
+            //   1 132 columns   4 sixel graphics   6 selective erase   9 NRCS
+            //   15 technical charset  17 terminal-state interrogation (DECRQSS etc.)
+            //   18 windowing ext   21 horizontal scrolling (DECSLRM/DECIC/DECDC)
+            //   22 ANSI colour   28 rectangular editing   52 OSC 52 clipboard
+            // Not reported: 2 printer, 3 ReGIS, 8 UDK, 16/29 locator.
+            std::string r = "\x1b[?" + std::to_string(60 + std::clamp(decscl_level_, 1, 5));
+            if (decscl_level_ >= 2) r += ";1;4;6;9;15;22";
+            if (decscl_level_ >= 3) r += ";17";
+            if (decscl_level_ >= 4) r += ";18;21;28";
+            r += ";52c";
+            reply(r);
         }
         break;
-    case 'n': // Device Status Report
-        if (!d.private_marker) {
-            const int req = param_raw(p, 0, 0);
-            if (req == 5) {
-                reply("\x1b[0n"); // terminal OK
-            } else if (req == 6) {
-                // CPR: cursor position, 1-based row;col.
-                std::string r = "\x1b[";
-                r += std::to_string(cursor_.row.get() + 1);
-                r += ';';
-                r += std::to_string(cursor_.col.get() + 1);
-                r += 'R';
-                reply(r);
-            }
+    case 'n': { // DSR (CSI Ps n) / DECDSR (CSI ? Ps n), as xterm
+        const bool dec = d.private_marker && d.marker == '?';
+        if (d.private_marker && !dec) break;
+        const std::string intro = dec ? "\x1b[?" : "\x1b[";
+        switch (param_raw(p, 0, 0)) {
+        case 5: reply(intro + "0n"); break; // operating status: OK
+        case 6: { // CPR / DECXCPR: origin-relative in DECOM
+            std::string r = "\x1b[" + std::string(dec ? "?" : "");
+            r += std::to_string(cursor_row_rel() + 1) + ';' + std::to_string(cursor_col_rel() + 1);
+            if (dec) r += ";1"; // page
+            reply(r + 'R');
+            break;
+        }
+        case 15: if (dec) reply("\x1b[?13n"); break;           // no printer
+        case 25: if (dec) reply("\x1b[?20n"); break;           // UDKs unlocked
+        case 26: if (dec) reply("\x1b[?27;1;0;0n"); break;     // keyboard: N. American, ready, LK201
+        case 55: if (dec) reply("\x1b[?53n"); break;           // no locator
+        case 56: if (dec) reply("\x1b[?57;0n"); break;         // locator type: unknown
+        case 62: if (dec) reply("\x1b[0*{"); break;            // DECMSR: no macro space
+        case 63: // DECCKSR: memory checksum
+            if (dec) reply("\x1bP" + std::to_string(param_raw(p, 1, 0)) + "!~0000\x1b\\");
+            break;
+        case 75: if (dec) reply("\x1b[?70n"); break;           // data integrity: no errors
+        case 85: if (dec) reply("\x1b[?83n"); break;           // multi-session: not configured
+        case 996: // color-scheme query (contour/kitty): dark
+            if (dec) reply("\x1b[?997;1n");
+            break;
+        default: break;
+        }
+        break;
+    }
+    case 't': {
+        if (d.intermediates == "$") { // DECRARA: toggle SGR attrs in a rect
+            if (auto rc = parse_rect(p, 0)) mark_rect(*rc, p.subspan(std::min<std::size_t>(4, p.size())), true);
+            break;
+        }
+        if (d.private_marker && d.marker == '>') { // XTSMTITLE: title modes on
+            for (int m : p) set_title_mode(m, true);
+            break;
+        }
+        if (d.private_marker || !d.intermediates.empty()) break;
+        window_op(p, d.omitted);
+        break;
+    }
+    case 'T':
+        if (d.private_marker && d.marker == '>') { // XTRMTITLE
+            for (int m : p) set_title_mode(m, false);
+        } else if (!d.private_marker && d.intermediates.empty()) {
+            scroll_down(param_or(p, 0, 1)); // SD
         }
         break;
     case 'q':
         if (d.private_marker && d.marker == '>') {
-            // XTVERSION: CSI > 0 q -> report name+version as a DCS string.
-            reply("\x1bP>|toe(0.1)\x1b\\");
-        } else if (d.intermediates.size() == 1 && d.intermediates[0] == ' ') {
+            if (param_raw(p, 0, 0) == 0) reply("\x1bP>|toe(0.1)\x1b\\"); // XTVERSION
+        } else if (d.intermediates == "\"") { // DECSCA
+            const int ps = param_raw(p, 0, 0);
+            if (ps == 1) set_protect(Protect::dec, true);
+            else if (ps == 0 || ps == 2) set_protect(Protect::dec, false);
+        } else if (d.intermediates == " ") {
             // DECSCUSR: CSI Ps SP q -> set cursor shape + blink.
             //   0/1 blinking block, 2 steady block, 3 blinking underline,
             //   4 steady underline, 5 blinking bar, 6 steady bar.
@@ -2019,54 +2722,20 @@ void Screen::csi(const vt::CsiDispatch &d) {
             }
         }
         break;
-    case 'm': apply_sgr(p, d.sub); break;                   // SGR
-    case 't': { // XTWINOPS window ops, or DECRARA (reverse attrs in rect)
-        if (d.intermediates.size() == 1 && d.intermediates[0] == '$') {
-            // DECRARA: CSI t;l;b;r ; Ps... $ t -> toggle SGR attrs in a rect.
-            change_rect_attrs(param_raw(p, 0, 1), param_raw(p, 1, 1), param_raw(p, 2, 0),
-                              param_raw(p, 3, 0), p.subspan(std::min<std::size_t>(4, p.size())),
-                              /*reset=*/true);
-            break;
-        }
-        if (d.private_marker) break;
-        const int op = param_raw(p, 0, 0);
-        if (op == 14) { // report text-area size in pixels: CSI 4 ; h ; w t
-            std::string r = "\x1b[4;";
-            r += std::to_string(size_.rows * cell_h_);
-            r += ';';
-            r += std::to_string(size_.cols * cell_w_);
-            r += 't';
-            reply(r);
-        } else if (op == 16) { // report cell size in pixels: CSI 6 ; h ; w t
-            std::string r = "\x1b[6;";
-            r += std::to_string(cell_h_);
-            r += ';';
-            r += std::to_string(cell_w_);
-            r += 't';
-            reply(r);
-        } else if (op == 18) { // report text-area size in cells: CSI 8 ; r ; c t
-            std::string r = "\x1b[8;";
-            r += std::to_string(size_.rows);
-            r += ';';
-            r += std::to_string(size_.cols);
-            r += 't';
-            reply(r);
-        }
-        // Other window ops (resize/move/iconify) are honoured by the host, not
-        // the model — ignored here.
-        break;
-    }
     case 'p':
-        // DECRQM: CSI ? Ps $ p (private) or CSI Ps $ p (ANSI) -> report mode.
-        if (d.intermediates.size() == 1 && d.intermediates[0] == '$') {
-            report_mode(param_raw(p, 0, 0), d.private_marker);
-        } else if (d.intermediates.size() == 1 && d.intermediates[0] == '!') {
-            // DECSTR (CSI ! p): soft reset. Unlike RIS it keeps screen content;
-            // it restores modes, attributes, the scroll region and the cursor.
-            soft_reset();
+        if (d.intermediates == "$") {
+            report_mode(param_raw(p, 0, 0), d.private_marker); // DECRQM
+        } else if (d.intermediates == "!") {
+            soft_reset(); // DECSTR
+        } else if (d.intermediates == "\"") { // DECSCL: CSI Pl ; Pc " p
+            const int lvl = param_raw(p, 0, 0);
+            if (lvl >= 61 && lvl <= 65) {
+                soft_reset();
+                decscl_level_ = lvl - 60;
+            }
         }
         break;
-    default: break; // unhandled — silently ignore for now
+    default: break; // unhandled
     }
 }
 
@@ -2150,28 +2819,41 @@ void Screen::dcs(std::string_view prefix, std::string_view data) {
 }
 
 void Screen::decrqss(std::string_view req) {
-    // Build the DECRQSS response body for a known setting, or report invalid.
-    //   valid:   DCS 1 $ r <body> ST
-    //   invalid: DCS 0 $ r ST
+    // DECRQSS (xterm do_dcs '$q'): DCS 1 $ r <setting> ST, or DCS 0 $ r ST.
     std::string body;
     bool valid = true;
+    const auto with = [&](int v) { body = std::to_string(v) + std::string(req); };
 
-    if (req == "q") {
-        // DECSCUSR: <ps> SP q, where ps encodes shape+blink (see the setter).
+    if (req == " q") { // DECSCUSR
         int ps = 1;
         switch (cursor_style_.shape) {
         case CursorShape::block:     ps = cursor_style_.blink ? 1 : 2; break;
         case CursorShape::underline: ps = cursor_style_.blink ? 3 : 4; break;
         case CursorShape::bar:       ps = cursor_style_.blink ? 5 : 6; break;
         }
-        body = std::to_string(ps) + " q";
-    } else if (req == "r") {
-        // DECSTBM: <top> ; <bottom> r, 1-based.
-        body = std::to_string(scroll_top_ + 1) + ";" +
-               std::to_string(scroll_bottom_ + 1) + "r";
-    } else if (req == "m") {
-        // SGR: the active pen as a ';'-joined parameter list, ending in 'm'.
+        with(ps);
+    } else if (req == "\"q") { // DECSCA
+        with(protect_kind_ == Protect::dec && has(pen_.attr, Attr::DecProtect) ? 1 : 0);
+    } else if (req == "\"p") { // DECSCL: level ; 7-bit controls
+        body = std::to_string(60 + std::clamp(decscl_level_, 1, 5)) + ";1\"p";
+    } else if (req == "r") { // DECSTBM
+        body = std::to_string(scroll_top_ + 1) + ";" + std::to_string(scroll_bottom_ + 1) + "r";
+    } else if (req == "s") { // DECSLRM
+        body = std::to_string(scroll_left_ + 1) + ";" + std::to_string(scroll_right_ + 1) + "s";
+    } else if (req == "m") { // SGR
         body = current_sgr() + "m";
+    } else if (req == "t") { // DECSLPP: lines per page
+        with(size_.rows);
+    } else if (req == "$|") { // DECSCPP: columns per page
+        with(deccolm_ ? 132 : 80);
+    } else if (req == "*|") { // DECSNLS: lines per screen
+        with(size_.rows);
+    } else if (req == "*x") { // DECSACE
+        with(decsace_);
+    } else if (req == "$}") { // DECSASD: active status display = main
+        with(0);
+    } else if (req == "$~") { // DECSSDT: status line type = none
+        with(0);
     } else {
         valid = false;
     }
@@ -2223,7 +2905,10 @@ std::string Screen::current_sgr() const {
 void Screen::esc(const vt::EscDispatch &d) {
     if (d.intermediates.empty()) {
         switch (d.final) {
-        case 'c': // RIS — reset to initial state.
+        case 'c': // RIS — reset to initial state (xterm ReallyReset(full)).
+            // Back to the primary screen first; the alternate one is discarded.
+            if (on_alt_) leave_alt_screen();
+            alt_used_ = false;
             // Blank the visible grid, then drop the scrollback in a way that no
             // stale (e.g. BCE-coloured) cell can resurface when slots are later
             // recycled — see RowRing::reset_scrollback. This is O(rows+cap), NOT
@@ -2248,6 +2933,29 @@ void Screen::esc(const vt::EscDispatch &d) {
             hover_link_ = 0;
             wrap_pending_ = false;
             origin_mode_ = false;
+            autowrap_ = true;
+            reverse_wrap_ = reverse_wrap_ext_ = false;
+            insert_mode_ = newline_mode_ = kam_ = srm_ = false;
+            app_cursor_keys_ = app_keypad_ = false;
+            bracketed_paste_ = false;
+            mouse_mode_ = MouseMode::off;
+            mouse_encoding_ = 0;
+            mouse_sgr_ = false;
+            alt_scroll_ = false;
+            cursor_shown_ = true;
+            if (deccolm_ && allow_deccolm_ && size_.cols != 80) // xterm: back to 80 columns
+                request_resize(Extent{80, size_.rows});
+            deccolm_ = false;
+            decscnm_ = false;
+            decbkm_ = false;
+            decsace_ = 0;
+            protect_kind_ = Protect::off;
+            title_hex_ = title_set_hex_ = title_utf8_ = false;
+            title_stack_.clear();
+            saved_modes_.clear();
+            sgr_stack_.clear();
+            saved_[0] = saved_[1] = SavedCursor{};
+            reset_tab_stops();
             scroll_top_ = 0;
             scroll_bottom_ = size_.rows - 1;
             scroll_left_ = 0;
@@ -2259,6 +2967,7 @@ void Screen::esc(const vt::EscDispatch &d) {
             focus_events_ = false;
             kitty_stack_.assign(1, 0); // reset kitty keyboard flags to base
             cursor_style_ = {};        // reset cursor shape
+            if (!color_edits_.empty()) reset_entire_palette();
             std::fill(line_attr_.begin(), line_attr_.end(), LineAttr::normal);
             graphics_.clear();
             stamp_all();
@@ -2270,44 +2979,38 @@ void Screen::esc(const vt::EscDispatch &d) {
         case 'H': set_tab_stop(); return;   // HTS (set tab stop)
         case '=': app_keypad_ = true; return;  // DECKPAM (application keypad)
         case '>': app_keypad_ = false; return; // DECKPNM (normal keypad)
-        case '6': // DECBI — back index: cursor left, or shift content right at
-                  // the left margin (a new blank column opens at the left).
-            if (cursor_.col.get() <= margin_left()) {
-                const std::int32_t l = margin_left(), r = margin_right();
-                for (std::int32_t row = scroll_top_; row <= scroll_bottom_; ++row) {
-                    for (std::int32_t c = r; c > l; --c) copy_cell(row, c, row, c - 1);
-                    at(Row{row}, Col{l}) = blank_cell();
-                }
-                touch();
+        case '6': // DECBI (xterm xtermColIndex toLeft): at the left margin, scroll
+                  // the margin box right one column; otherwise CUB 1.
+            if (decscl_level_ < 4) return;
+            if (col_in_margins(cursor_.col.get()) && cursor_.col.get() == margin_left()) {
+                column_scroll(1, false);
             } else {
-                cursor_.col = Col{cursor_.col.get() - 1};
+                cursor_back(1);
             }
             return;
-        case '9': // DECFI — forward index: cursor right, or shift content left at
-                  // the right margin (a new blank column opens at the right).
-            if (cursor_.col.get() >= margin_right()) {
-                const std::int32_t l = margin_left(), r = margin_right();
-                for (std::int32_t row = scroll_top_; row <= scroll_bottom_; ++row) {
-                    for (std::int32_t c = l; c < r; ++c) copy_cell(row, c, row, c + 1);
-                    at(Row{row}, Col{r}) = blank_cell();
-                }
-                touch();
+        case '9': // DECFI: at the right margin, scroll the box left; else CUF 1.
+            if (decscl_level_ < 4) return;
+            if (col_in_margins(cursor_.col.get()) && cursor_.col.get() == margin_right()) {
+                column_scroll(1, true);
             } else {
-                cursor_.col = Col{cursor_.col.get() + 1};
+                move_cursor_horiz(1);
             }
             return;
-        case 'M': // RI (reverse index)
-            if (cursor_.row.get() == scroll_top_) {
-                scroll_down(1);
-            } else if (cursor_.row.get() > 0) {
-                --cursor_.row;
-                touch();
-            }
-            return;
-        case 'E': // NEL (next line)
-            carriage_return();
+        case 'M': reverse_index(); return;  // RI
+        case 'E': // NEL: index, then return
             line_feed();
+            carriage_return();
             return;
+        case 'V': set_protect(Protect::iso, true); return;   // SPA (8-bit 0x96)
+        case 'Z': { // DECID: obsolete form of DA1 (xterm answers it as DA1)
+            static constexpr int none[] = {0};
+            vt::CsiDispatch da{};
+            da.params = std::span<const int>(none, 0);
+            da.final = 'c';
+            csi(da);
+            return;
+        }
+        case 'W': pen_.attr &= ~(Attr::DecProtect | Attr::IsoProtect); return; // EPA
         default: break;
         }
     }
@@ -2329,12 +3032,21 @@ void Screen::esc(const vt::EscDispatch &d) {
         case '4': set_line_attr(r, LineAttr::double_bottom); return; // DECDHL bottom
         case '5': set_line_attr(r, LineAttr::normal); return;        // DECSWL single
         case '6': set_line_attr(r, LineAttr::double_width); return;  // DECDWL
-        case '8': // DECALN — fill the whole screen with 'E' (alignment test)
+        case '8': // DECALN (xterm): reset DECOM, margins, rendition and line
+                  // sizes, home, then fill the screen with 'E'.
+            origin_mode_ = false;
+            wrap_pending_ = false;
+            pen_ = Pen{};
+            scroll_top_ = 0;
+            scroll_bottom_ = size_.rows - 1;
+            scroll_left_ = 0;
+            scroll_right_ = size_.cols - 1;
             for (std::int32_t row = 0; row < size_.rows; ++row)
                 for (std::int32_t col = 0; col < size_.cols; ++col)
                     at(Row{row}, Col{col}) = Cell{U'E', Pen{}, 1, 0, 0};
             std::fill(line_attr_.begin(), line_attr_.end(), LineAttr::normal);
             cursor_ = Pos{};
+            stamp_all();
             touch();
             return;
         default: return;
@@ -2368,14 +3080,21 @@ void Screen::set_line_attr(std::int32_t row, LineAttr a) {
 // --- SGR (Select Graphic Rendition) ---------------------------------------
 
 void Screen::apply_sgr(std::span<const int> params, std::span<const std::uint8_t> sub) {
+    // SGR resets the rendition, not the selective-erase attribute (DECSCA /
+    // SPA live in the same attr word but are separate state).
+    const auto reset_pen = [this] {
+        const Attr keep = pen_.attr & (Attr::DecProtect | Attr::IsoProtect);
+        pen_ = Pen{};
+        pen_.attr = keep;
+    };
     if (params.empty()) {
-        pen_ = Pen{}; // ESC[m == ESC[0m == reset
+        reset_pen(); // ESC[m == ESC[0m == reset
         return;
     }
     for (std::size_t i = 0; i < params.size(); ++i) {
         const int c = params[i];
         switch (c) {
-        case 0: pen_ = Pen{}; break;
+        case 0: reset_pen(); break;
         case 1: pen_.attr |= Attr::Bold; break;
         case 2: pen_.attr |= Attr::Faint; break;
         case 3: pen_.attr |= Attr::Italic; break;

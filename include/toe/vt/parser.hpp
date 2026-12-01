@@ -50,6 +50,11 @@ struct CsiDispatch {
     // by a COLON (a sub-parameter), e.g. SGR 4:3 (curly underline) or
     // 38:2:r:g:b. Distinguishes ':' from ';' so those can be handled correctly.
     std::span<const std::uint8_t> sub;
+    // Bit i set: param i had no digits ("CSI ;5 H"). It reads as 0 in
+    // `params`; xterm calls it DEFAULT, and a few controls (window ops) treat
+    // omitted and 0 differently. Params past 31 are never asked about.
+    std::uint32_t omitted = 0;
+    [[nodiscard]] bool is_omitted(std::size_t i) const noexcept { return i < 32 && ((omitted >> i) & 1u); }
     std::string_view intermediates; // collected intermediate bytes (0x20-0x2F)
     char final{};
     bool private_marker{}; // leading '?' etc. (0x3C-0x3F)
@@ -65,6 +70,7 @@ struct EscDispatch {
 // A completed OSC string, e.g. ESC ] 0 ; title BEL  ->  {"0;title"}.
 struct OscDispatch {
     std::string_view data;
+    bool bel = false; // terminated by BEL (else ST): replies use the same
 };
 
 // A completed DCS (Device Control String), e.g. ESC P + q <hex> ST for
@@ -108,6 +114,7 @@ private:
         DcsPassthrough,  // collecting the DCS payload until ST
         DcsIgnore,
         ApcString,       // ESC _ ... ST (kitty graphics)
+        SosPmString,     // ESC X / ESC ^ ... ST (ignored)
         // UTF-8 continuation is handled inline in Ground via utf8_.
     };
 
@@ -152,6 +159,8 @@ private:
     // CSI accumulation
     std::vector<int> params_{};
     std::vector<std::uint8_t> param_sub_{}; // colon-joined flag per param
+    std::uint32_t param_omit_{0};            // bit i: param i had no digits
+    bool param_digits_{false};               // the current param has a digit
     bool param_started_{false};
     std::string intermediates_{};
     char marker_{0};

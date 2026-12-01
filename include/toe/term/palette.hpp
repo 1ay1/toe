@@ -27,6 +27,54 @@ public:
     [[nodiscard]] Rgb default_bg() const noexcept { return bg_; }
     [[nodiscard]] Rgb cursor_color() const noexcept { return cursor_ ? *cursor_ : fg_; }
 
+    // xterm's dynamic colours, by OSC number: 10 text fg, 11 text bg, 12 text
+    // cursor, 13 pointer fg, 14 pointer bg, 15 Tek fg, 16 Tek bg, 17
+    // highlight bg, 18 Tek cursor, 19 highlight fg. Unset ones follow the
+    // text colours as xterm's do (pointer/Tek/highlight-fg = fg, the rest bg).
+    [[nodiscard]] Rgb dynamic(int osc) const noexcept {
+        switch (osc) {
+        case 10: return fg_;
+        case 11: return bg_;
+        case 12: return cursor_color();
+        default: break;
+        }
+        if (osc < 13 || osc > 19) return fg_;
+        const auto &v = dyn_[static_cast<std::size_t>(osc - 13)];
+        if (v) return *v;
+        return (osc == 14 || osc == 16 || osc == 17) ? bg_ : fg_;
+    }
+    bool set_dynamic(int osc, std::optional<Rgb> c) noexcept {
+        switch (osc) {
+        case 10: return c ? set_default_fg(*c) : false;
+        case 11: return c ? set_default_bg(*c) : false;
+        case 12: return set_cursor_color(c);
+        default: break;
+        }
+        if (osc < 13 || osc > 19) return false;
+        auto &v = dyn_[static_cast<std::size_t>(osc - 13)];
+        if (v == c) return false;
+        v = c;
+        return true;
+    }
+
+    // xterm special colours (OSC 5 / OSC 4 at 256+n): 0 bold, 1 underline,
+    // 2 blink, 3 reverse, 4 italic. Unset: the text foreground.
+    static constexpr int kSpecials = 5;
+    [[nodiscard]] Rgb special(int n) const noexcept {
+        if (n < 0 || n >= kSpecials) return fg_;
+        return special_[static_cast<std::size_t>(n)].value_or(fg_);
+    }
+    [[nodiscard]] bool special_set(int n) const noexcept {
+        return n >= 0 && n < kSpecials && special_[static_cast<std::size_t>(n)].has_value();
+    }
+    bool set_special(int n, std::optional<Rgb> c) noexcept {
+        if (n < 0 || n >= kSpecials) return false;
+        auto &v = special_[static_cast<std::size_t>(n)];
+        if (v == c) return false;
+        v = c;
+        return true;
+    }
+
     // Dynamic colour control (OSC 4/104, 10/11, 12/112). Setters return true
     // when the value actually changed, so a host can damage on change.
     bool set_index(std::uint8_t i, Rgb c) noexcept {
@@ -69,6 +117,8 @@ private:
     Rgb fg_{rgb(220, 220, 220)};
     Rgb bg_{rgb(23, 23, 28)};
     std::optional<Rgb> cursor_{}; // OSC 12; nullopt => follow fg
+    std::array<std::optional<Rgb>, 7> dyn_{};      // OSC 13..19
+    std::array<std::optional<Rgb>, kSpecials> special_{}; // OSC 5
 };
 
 } // namespace toe::term

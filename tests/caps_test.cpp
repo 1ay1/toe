@@ -152,7 +152,7 @@ int main() {
             {"rgb:f/0/0",          "ffff/0000/0000", "OSC 4 round-trips rgb: 1-digit"},
             {"rgb:ffff/0000/0000", "ffff/0000/0000", "OSC 4 round-trips rgb: 4-digit"},
             {"rgb:FF/00/00",       "ffff/0000/0000", "OSC 4 accepts uppercase hex"},
-            {"#f00",               "ffff/0000/0000", "OSC 4 round-trips #RGB"},
+            {"#f00",               "f0f0/0000/0000", "OSC 4 #RGB shifts like Xlib (#f00 = f000/0/0)"},
             {"#ff0000",            "ffff/0000/0000", "OSC 4 round-trips #RRGGBB"},
             {"rgb:80/80/80",       "8080/8080/8080", "OSC 4 round-trips a mid value"},
         };

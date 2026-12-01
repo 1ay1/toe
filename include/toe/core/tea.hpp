@@ -51,8 +51,13 @@ struct SetTitle {
 };
 
 // Resize the child's PTY to a new cell grid (after a window resize).
+// When `requested` is true the PROGRAM asked for this size (XTWINOPS 8,
+// DECCOLM, DECSLPP, DECSNLS...): the model has already been resized, as a
+// real terminal would before reading the next byte, and the host should
+// resize its window and the pty to match.
 struct ResizePty {
     Extent size;
+    bool requested = false;
 };
 
 // Ring the terminal bell (BEL / audible or visual).
@@ -63,9 +68,17 @@ struct Quit {
     int code = 0;
 };
 
+// A window-manager request from the program (XTWINOPS): the host honours it
+// if it can. Resizes arrive as ResizePty; the model already reflects the
+// state it asked for (iconified, position), so reports stay coherent.
+struct WindowOp {
+    enum class Kind : std::uint8_t { iconify, deiconify, move, raise, lower, refresh, maximize, restore, fullscreen } kind{};
+    std::int32_t x = 0, y = 0; // move: pixel position
+};
+
 // The closed set of effects. Adding a new kind of side effect means adding a
 // variant here and a case in the Runtime — the compiler enforces completeness.
-using Cmd = std::variant<WriteChild, SetClipboard, SetTitle, ResizePty, RingBell, Quit>;
+using Cmd = std::variant<WriteChild, SetClipboard, SetTitle, ResizePty, RingBell, Quit, WindowOp>;
 
 // A batch of effects returned from one update step (often empty).
 using Cmds = std::vector<Cmd>;
