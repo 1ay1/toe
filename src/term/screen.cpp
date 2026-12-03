@@ -2028,10 +2028,11 @@ void Screen::set_window_title(std::string t) {
 //   CSI = flags ; mode u   set current level's flags (mode 1=set,2=or,3=and-not)
 void Screen::kitty_keyboard(const vt::CsiDispatch &d) {
     const auto p = d.params;
+    auto &stack = kitty_stack_[on_alt_ ? 1 : 0];  // each screen its own (the kitty spec)
     switch (d.marker) {
     case '?': { // query the active flags
         std::string r = "\x1b[?";
-        r += std::to_string(static_cast<int>(kitty_stack_.back()));
+        r += std::to_string(static_cast<int>(stack.back()));
         r += 'u';
         reply(r);
         break;
@@ -2039,19 +2040,19 @@ void Screen::kitty_keyboard(const vt::CsiDispatch &d) {
     case '>': { // push a new level
         const auto flags = static_cast<std::uint8_t>(param_raw(p, 0, 0) & 0x1F);
         // Bound the stack so a hostile stream can't grow it without limit.
-        if (kitty_stack_.size() < 256) kitty_stack_.push_back(flags);
-        else kitty_stack_.back() = flags;
+        if (stack.size() < 256) stack.push_back(flags);
+        else stack.back() = flags;
         break;
     }
     case '<': { // pop n levels (but never the base level)
         int n = param_or(p, 0, 1);
-        while (n-- > 0 && kitty_stack_.size() > 1) kitty_stack_.pop_back();
+        while (n-- > 0 && stack.size() > 1) stack.pop_back();
         break;
     }
     case '=': { // set the active level's flags per mode
         const auto flags = static_cast<std::uint8_t>(param_raw(p, 0, 0) & 0x1F);
         const int mode = param_or(p, 1, 1);
-        std::uint8_t &cur = kitty_stack_.back();
+        std::uint8_t &cur = stack.back();
         switch (mode) {
         case 1: cur = flags; break;                    // set
         case 2: cur = static_cast<std::uint8_t>(cur | flags); break;   // or
@@ -2089,7 +2090,8 @@ void Screen::soft_reset() {
     scroll_left_ = 0;
     scroll_right_ = size_.cols - 1;
     lr_margins_ = false;
-    kitty_stack_.assign(1, 0);
+    kitty_stack_[on_alt_ ? 1 : 0].assign(1, 0);
+    modify_other_keys_ = 0;
     wrap_pending_ = false;
     save_cursor();
     saved_[on_alt_ ? 1 : 0].pos = Pos{};
@@ -2232,6 +2234,7 @@ void Screen::enter_alt_screen() {
     alt_used_ = true;
     scroll_offset_ = 0; // alt screen has no scrollback
     on_alt_ = true;
+    kitty_stack_[1].assign(1, 0); // a fresh keyboard stack for the program that wants this screen
     clamp_cursor();
     stamp_all();
     touch();
@@ -2478,6 +2481,11 @@ void Screen::csi(const vt::CsiDispatch &d) {
     case 'g': clear_tab_stop(param_raw(p, 0, 0)); break;   // TBC
     case 'm':
         if (d.intermediates.empty() && !d.private_marker) apply_sgr(p, d.sub); // SGR
+        else if (d.private_marker && d.marker == '>' && d.intermediates.empty()) {
+            // XTMODKEYS (CSI > Pp ; Pv m): only modifyOtherKeys (Pp 4) changes
+            // what keys send; no value (or CSI > 4 n, XTMODKEYS reset) is off
+            if (param_raw(p, 0, 0) == 4) modify_other_keys_ = std::clamp(param_raw(p, 1, 0), 0, 3);
+        }
         break;
     default:
         csi_cold(d); // the rarely used controls, out of line: keeps this frame small
@@ -2666,6 +2674,10 @@ void Screen::csi(const vt::CsiDispatch &d) {
         }
         break;
     case 'n': { // DSR (CSI Ps n) / DECDSR (CSI ? Ps n), as xterm
+        if (d.private_marker && d.marker == '>') { // XTMODKEYS reset (CSI > Pp n): Pp 4, modifyOtherKeys off
+            if (p.empty() || param_raw(p, 0, 0) == 4) modify_other_keys_ = 0;
+            break;
+        }
         const bool dec = d.private_marker && d.marker == '?';
         if (d.private_marker && !dec) break;
         const std::string intro = dec ? "\x1b[?" : "\x1b[";
@@ -3026,7 +3038,9 @@ void Screen::esc(const vt::EscDispatch &d) {
             charset_use_g1_ = false;
             sync_output_ = false; // never leave rendering frozen after a reset
             focus_events_ = false;
-            kitty_stack_.assign(1, 0); // reset kitty keyboard flags to base
+            kitty_stack_[0].assign(1, 0); // reset kitty keyboard flags to base
+            kitty_stack_[1].assign(1, 0);
+            modify_other_keys_ = 0;
             cursor_style_ = {};        // reset cursor shape
             if (!color_edits_.empty()) reset_entire_palette();
             std::fill(line_attr_.begin(), line_attr_.end(), LineAttr::normal);

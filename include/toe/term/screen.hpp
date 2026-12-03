@@ -191,8 +191,16 @@ public:
         KittyReportText = 16,
     };
     [[nodiscard]] std::uint8_t kitty_keyboard_flags() const noexcept {
-        return kitty_stack_.back();
+        return kitty_stack_[on_alt_ ? 1 : 0].back();
     }
+    /// A screen's whole flag stack, base first (`alt`: the alternate screen's).
+    [[nodiscard]] const std::vector<std::uint8_t>& kitty_keyboard_stack(bool alt) const noexcept {
+        return kitty_stack_[alt ? 1 : 0];
+    }
+    // --- xterm modifyOtherKeys (XTMODKEYS: CSI > 4 ; Pv m) -------------------
+    // 0 off (the default), 1 or 2 (or 3): how modified keys are reported. Kept
+    // as state so a multiplexer can tell the outer terminal what's in effect.
+    [[nodiscard]] int modify_other_keys() const noexcept { return modify_other_keys_; }
 
     // --- dynamic colours (OSC 4/104, 10/11, 12/112) ------------------------
     // Recorded as data in the model; the renderer syncs its palette from these
@@ -831,7 +839,11 @@ private:
     // Per logical row DEC line attribute (ESC # 3/4/5/6). Sized to rows.
     std::vector<LineAttr> line_attr_{};
     // Kitty keyboard flag stack; back() is active. Never empty (base = 0).
-    std::vector<std::uint8_t> kitty_stack_{0};
+    // The kitty keyboard flags: a stack per screen (main, alternate), as the
+    // protocol requires -- an editor's flags on the alternate screen never
+    // leak into the shell's on the main one.
+    std::vector<std::uint8_t> kitty_stack_[2]{{0}, {0}};
+    int modify_other_keys_ = 0;
     // Dynamic-colour edits (OSC 4/104/10/11/12/112), applied by the renderer.
     std::vector<ColorEdit> color_edits_{};
     std::uint64_t palette_epoch_{0};

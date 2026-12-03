@@ -985,6 +985,35 @@ int main() {
         feed(s, "\x1b[<9u"); // over-pop never underflows base
         expect(s.kitty_keyboard_flags() == 0, "kitty over-pop keeps base level");
     }
+    // ...a stack per screen: an editor's flags on the alternate screen never
+    // outlive it, and never reach the shell's (the kitty spec)
+    {
+        term::Screen s{Extent{10, 3}};
+        feed(s, "\x1b[>1u");                  // the shell's
+        feed(s, "\x1b[?1049h\x1b[>11u");      // an editor's, on the alternate screen
+        expect(s.kitty_keyboard_flags() == 11, "kitty: the alternate screen has its own flags");
+        feed(s, "\x1b[?1049l");               // the editor quits without popping
+        expect(s.kitty_keyboard_flags() == 1, "kitty: leaving the alternate screen restores the main screen's flags");
+        feed(s, "\x1b[?1049h");
+        expect(s.kitty_keyboard_flags() == 0, "kitty: a new visit to the alternate screen starts from base");
+        feed(s, "\x1b[?1049l\x1b[!p");
+        expect(s.kitty_keyboard_flags() == 0, "kitty: DECSTR resets the flags");
+    }
+    // --- xterm modifyOtherKeys: kept as state ------------------------------
+    {
+        term::Screen s{Extent{10, 3}};
+        expect(s.modify_other_keys() == 0, "modifyOtherKeys: off by default");
+        feed(s, "\x1b[>4;2m");
+        expect(s.modify_other_keys() == 2, "modifyOtherKeys: CSI > 4 ; 2 m sets 2");
+        feed(s, "\x1b[>4m");
+        expect(s.modify_other_keys() == 0, "modifyOtherKeys: CSI > 4 m turns it off");
+        feed(s, "\x1b[>4;1m\x1b[>4n");
+        expect(s.modify_other_keys() == 0, "modifyOtherKeys: CSI > 4 n resets it");
+        feed(s, "\x1b[>4;2m\x1b" "c");
+        expect(s.modify_other_keys() == 0, "modifyOtherKeys: RIS resets it");
+        feed(s, "\x1b[>1;2m");
+        expect(s.modify_other_keys() == 0, "XTMODKEYS for other keys leaves modifyOtherKeys");
+    }
 
     // --- OSC 4 / 104: palette set + reset ----------------------------------
     // OSC is routed by feed_output (which owns the palette), not Screen::apply,
