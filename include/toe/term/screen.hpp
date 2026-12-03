@@ -886,6 +886,11 @@ public:
     // The OSC 8 URI under a viewport cell, or empty if none. The host opens it
     // on click.
     [[nodiscard]] std::string_view link_at(std::int32_t vrow, std::int32_t col) const noexcept;
+    // The URI behind an OSC 8 link id (Cell::link), wherever the cell is --
+    // history included; empty for 0 or an id the table no longer holds.
+    [[nodiscard]] std::string_view link_uri(std::uint16_t id) const noexcept {
+        return id != 0 && id - 1u < links_.size() ? std::string_view(links_[id - 1u]) : std::string_view{};
+    }
 
     // Highlight (hover-underline) the link under a viewport cell so it reads as
     // clickable. Pass (-1,-1) to clear. Returns true if the hovered link id
