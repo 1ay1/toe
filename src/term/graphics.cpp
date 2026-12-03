@@ -333,8 +333,17 @@ bool Graphics::handle_apc(std::string_view data, std::int64_t cursor_abs_row,
     }
 
     // Transmit (a=t) or transmit+display (a=T). Both accumulate payload, keyed
-    // by id; a=q (query) is ignored. Auto-assign an id when none is given so
-    // chunked transfers can coalesce.
+    // by id. A query (a=q) asks whether the data would load -- as kitty, it's
+    // answered (OK, or why not) and nothing is stored. Auto-assign an id when
+    // none is given so chunked transfers can coalesce.
+    if (action == 'q') {
+        if (out_response && quiet < 2 && client_id != 0) {
+            const bool ok = format == 24 || format == 32 || (format == 100 && png_decoder());
+            if (ok && quiet < 1) *out_response = "\x1b_Gi=" + std::to_string(client_id) + ";OK\x1b\\";
+            else if (!ok) *out_response = "\x1b_Gi=" + std::to_string(client_id) + ";EINVAL:unsupported format\x1b\\";
+        }
+        return false;
+    }
     if (action != 't' && action != 'T') {
         return false;
     }
