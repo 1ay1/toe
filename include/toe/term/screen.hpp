@@ -289,6 +289,12 @@ public:
     enum class MouseMode { off, x10, normal, button, any };
     [[nodiscard]] MouseMode mouse_mode() const noexcept { return mouse_mode_; }
     [[nodiscard]] bool mouse_sgr() const noexcept { return mouse_sgr_; }
+    // Passive mouse tracking (DECSET 2029, Contour's vt-extensions): mouse
+    // events reported, but the wheel and selection stay the terminal's. A
+    // capability a host turns on (`set_passive_mouse_capable`); off, the mode
+    // is unknown to DECRQM and ignored, as in most terminals.
+    [[nodiscard]] bool passive_mouse() const noexcept { return passive_mouse_; }
+    void set_passive_mouse_capable(bool on) noexcept { passive_mouse_capable_ = on; if (!on) passive_mouse_ = false; }
     // Bracketed paste (CSI ?2004): wrap pasted text in ESC[200~ / ESC[201~.
     [[nodiscard]] bool bracketed_paste() const noexcept { return bracketed_paste_; }
     // DECCKM (CSI ?1): cursor/nav keys send SS3 (ESC O A) instead of CSI
@@ -782,6 +788,8 @@ private:
     bool meta_sends_esc_{false};    // ?1036
     bool color_scheme_report_{false};  // ?2031: report light/dark changes
     bool in_band_resize_{false};    // ?2048: report resizes in-band
+    bool passive_mouse_{false};     // ?2029: passive mouse tracking
+    bool passive_mouse_capable_{false};
     bool grapheme_mode_{true};      // ?2027: grapheme clustering (always on; reported)
     // Window/icon title stacks (CSI 22/23 t).
     struct TitleEntry {

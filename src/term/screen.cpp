@@ -1697,6 +1697,21 @@ void Screen::set_private_mode(int mode, bool set) {
     case 2027: break;                          // grapheme clustering: always on
     case 2031: color_scheme_report_ = set; break; // light/dark change notifications
     case 2048: in_band_resize_ = set; break;   // in-band resize reports
+    case 2029: // passive mouse tracking (Contour's vt-extensions): the app gets
+               // clicks and motion (SGR, button-event tracking implied), the
+               // terminal keeps its wheel scrolling and text selection
+        if (!passive_mouse_capable_) break;
+        passive_mouse_ = set;
+        if (set) {
+            if (mouse_mode_ == MouseMode::off || mouse_mode_ == MouseMode::x10 || mouse_mode_ == MouseMode::normal) mouse_mode_ = MouseMode::button;
+            mouse_encoding_ = 1006;
+            mouse_sgr_ = true;
+        } else {
+            mouse_mode_ = MouseMode::off;  // (the spec: off clears every mouse mode and encoding)
+            mouse_encoding_ = 0;
+            mouse_sgr_ = false;
+        }
+        break;
     // Modes xterm lets an app set and read back that have no effect on the
     // screen model (printer, NRCS, keyboard-mapping and font controls):
     // stored so DECRQM reports them truthfully.
@@ -1774,6 +1789,7 @@ void Screen::report_mode(int mode, bool priv) {
         case 2027: pv = kPermSet; break;                   // grapheme clustering
         case 2031: pv = b(color_scheme_report_); break;
         case 2048: pv = b(in_band_resize_); break;
+        case 2029: pv = passive_mouse_capable_ ? b(passive_mouse_) : kUnknown; break;  // (Contour's spec)
         // DEC modes a VT520 has that make no sense for a soft terminal: xterm
         // reports them permanently reset, and so do we.
         case 10: case 11: case 13: case 14: case 16: case 34: case 36:
@@ -3038,6 +3054,7 @@ void Screen::esc(const vt::EscDispatch &d) {
             charset_use_g1_ = false;
             sync_output_ = false; // never leave rendering frozen after a reset
             focus_events_ = false;
+            passive_mouse_ = false;
             kitty_stack_[0].assign(1, 0); // reset kitty keyboard flags to base
             kitty_stack_[1].assign(1, 0);
             modify_other_keys_ = 0;

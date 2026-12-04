@@ -1000,6 +1000,19 @@ int main() {
         expect(s.kitty_keyboard_flags() == 0, "kitty: DECSTR resets the flags");
     }
     // --- xterm modifyOtherKeys: kept as state ------------------------------
+    // --- passive mouse tracking (DECSET 2029, Contour): only when capable ----
+    {
+        term::Screen s{Extent{10, 3}};
+        expect(feed_replies(s, "\x1b[?2029$p") == "\x1b[?2029;0$y", "2029 unknown unless the host enables it");
+        feed(s, "\x1b[?2029h");
+        expect(!s.passive_mouse() && s.mouse_mode() == term::Screen::MouseMode::off, "2029 ignored when not capable");
+        s.set_passive_mouse_capable(true);
+        expect(feed_replies(s, "\x1b[?2029$p") == "\x1b[?2029;2$y", "2029 known, reset");
+        feed(s, "\x1b[?2029;1003h");
+        expect(s.passive_mouse() && s.mouse_sgr() && s.mouse_mode() == term::Screen::MouseMode::any, "2029 implies SGR, keeps any-motion");
+        feed(s, "\x1b[?2029l");
+        expect(!s.passive_mouse() && !s.mouse_sgr() && s.mouse_mode() == term::Screen::MouseMode::off, "2029 off clears every mouse mode");
+    }
     {
         term::Screen s{Extent{10, 3}};
         expect(s.modify_other_keys() == 0, "modifyOtherKeys: off by default");
