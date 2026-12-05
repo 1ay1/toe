@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: LGPL-2.0-or-later
+//
+// paint_test — the inverse of feed_output(), checked by toe itself.
+//
+// The contract (toe/term/paint.hpp): what paint_* writes, fed into a fresh
+// Model of the same size, gives the same cells -- glyph, width, pen,
+// combining marks, hyperlink target -- the same modes, and the cursor in
+// the same place. Every case here is "feed A, paint A, feed B, compare",
+// over hand-written screens and over random streams, so a paint bug and a
+// parse bug can't hide behind each other.
+//
+// Also here: the relay helpers (toe/vt/sequence.hpp) and mouse encoding
+// (toe/input/mouse.hpp), against the spellings xterm uses.
+
+#include <cstdio>
+#include <random>
+#include <string>
+#include <string_view>
+
+#include "toe/input/mouse.hpp"
+#include "toe/term/paint.hpp"
+#include "toe/term/update.hpp"
+#include "toe/vt/sequence.hpp"
+
+using namespace toe;
+
+namespace {
+
+int failures = 0;
+
+void check(bool ok, const char *what) {
+    if (!ok) {
+        std::printf("FAIL %s\n", what);
+        ++failures;
+    }
+}
+
+std::string show(std::string_view s) {
+    std::string o;
+    for (unsigned char c : s) {
+        if (c == 0x1b) o += "\\e";
+        else if (c < 0x20 || c == 0x7f) {
+            char b[8];
+            std::snprintf(b, sizeof b, "\\x%02x", c);
+            o += b;
+        } else o += static_cast<char>(c);
+    }
+    return o;
+}
+
+// The viewport of `a` and `b`, cell by cell, plus cursor and modes.
+bool same_screen(const term::Model &a, const term::Model &b, const char *what) {
+    const term::Screen &x = a.screen, &y = b.screen;
+    for (int r = 0; r < x.size().rows; ++r) {
+        const auto ra = x.row(Row{r}), rb = y.row(Row{r});
+        for (std::size_t c = 0; c < ra.size(); ++c) {
+            const term::Cell &p = ra[c], &q = rb[c];
+            const bool ok = term::draws_same(x, p, y, q);
+            if (!ok) {
+                std::printf("FAIL %s: cell (%d,%zu) differs: U+%04X w%d vs U+%04X w%d%s%s\n", what, r, c,
+                            static_cast<unsigned>(p.cp), p.width, static_cast<unsigned>(q.cp), q.width,
+                            p.pen == q.pen ? "" : " (pen)", x.link_uri(p.link) == y.link_uri(q.link) ? "" : " (link)");
+                ++failures;
+                return false;
+            }
+        }
+    }
+    const auto modes = [](const term::Screen &s) {
+        std::string m;
+        term::paint_modes(m, s);
+        return m;
+    };
+    if (modes(x) != modes(y)) {
+        std::printf("FAIL %s: modes differ\n  %s\n  %s\n", what, show(modes(x)).c_str(), show(modes(y)).c_str());
+        ++failures;
+        return false;
+    }
+    if (x.cursor() != y.cursor()) {
+        std::printf("FAIL %s: cursor (%d,%d) vs (%d,%d)\n", what, x.cursor().row.v, x.cursor().col.v, y.cursor().row.v,
+                    y.cursor().col.v);
+        ++failures;
+        return false;
+    }
+    return true;
+}
+
+term::Model model(int cols, int rows) {
+    term::Config cfg;
+    return term::Model{cfg, Extent{cols, rows}};
+}
+
+// Feed `bytes`, paint the viewport + modes + cursor, feed that into a fresh
+// model, compare.
+void roundtrip(std::string_view bytes, const char *what, int cols = 40, int rows = 8) {
+    term::Model a = model(cols, rows);
+    (void)term::feed_output(a, bytes);
+    std::string paint;
+    term::paint_rows(paint, a.screen, 0, rows - 1);
+    term::paint_modes(paint, a.screen);
+    term::place_cursor(paint, a.screen);
+    term::Model b = model(cols, rows);
+    (void)term::feed_output(b, paint);
+    same_screen(a, b, what);
+}
+
+void test_cells() {
+    roundtrip("plain text", "plain text");
+    roundtrip("\x1b[1;3;4mbold italic underlined\x1b[0m and not", "attributes");
+    roundtrip("\x1b[2;5;7;8;9;53mfaint blink reverse hidden strike overline", "more attributes");
+    roundtrip("\x1b[4:3mcurly\x1b[4:2m double\x1b[58;2;255;0;0m red line\x1b[58;5;99m indexed line", "underline styles + colour");
+    roundtrip("\x1b[31mred \x1b[91mbright \x1b[38;5;200m256 \x1b[38;2;1;2;3mrgb \x1b[42m\x1b[48;5;17mbg", "colours");
+    roundtrip("\x1b[44m  \x1b[0m trailing coloured blanks kept \x1b[44m   ", "coloured blanks");
+    roundtrip("wide: 界界 and an emoji 👍 end", "wide glyphs");
+    roundtrip("e\xcc\x81 combining, \xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd skin tone", "combining marks");
+    roundtrip("\x1b]8;;https://example.com\x1b\\a link\x1b]8;;\x1b\\ then \x1b]8;;https://b.example\x1b\\another\x1b]8;;\x1b\\",
+              "hyperlinks");
+    roundtrip("\x1b[3;5Hplaced\x1b[6;1Hlower\x1b[2;20H", "cursor placement");
+    // a wide glyph at the last column wraps, as the terminal would
+    roundtrip(std::string(39, 'x') + "界", "wide glyph at the edge");
+}
+
+void test_modes() {
+    roundtrip("\x1b[?25l\x1b[5 q\x1b[?2004h\x1b[?1h\x1b=", "cursor, paste, keys");
+    roundtrip("\x1b[?1002h\x1b[?1006h\x1b[?1004h", "mouse button + sgr + focus");
+    roundtrip("\x1b[?1003h\x1b[?1015h", "mouse any + urxvt");
+    roundtrip("\x1b[?9h", "mouse x10");
+    roundtrip("\x1b[>1u\x1b[>4;2m", "kitty flags + modifyOtherKeys");
+    roundtrip("\x1b[?1000h\x1b[?1000l\x1b[2 q", "modes turned back off");
+}
+
+// History: lines streamed through paint_lines land the same way, soft wraps
+// kept (so the terminal can reflow them).
+void test_lines() {
+    term::Model a = model(20, 4);
+    std::string in;
+    for (int i = 0; i < 12; ++i) in += "line " + std::to_string(i) + (i == 5 ? std::string(30, '#') : "") + "\r\n";
+    in += "\x1b[32mlast";
+    (void)term::feed_output(a, in);
+    const term::Screen &s = a.screen;
+    std::string paint;
+    term::paint_lines(paint, s, 0, s.viewport_to_abs(0) + s.size().rows);
+    term::Model b = model(20, 4);
+    (void)term::feed_output(b, paint);
+    // the screens' text agrees row for row, history too
+    const term::Screen &t = b.screen;
+    bool ok = s.viewport_to_abs(0) == t.viewport_to_abs(0);
+    for (std::int64_t r = 0; ok && r < s.viewport_to_abs(0) + s.size().rows; ++r) {
+        const auto x = s.abs_row_cells(r), y = t.abs_row_cells(r);
+        for (std::size_t c = 0; ok && c < x.size(); ++c) ok = x[c].cp == y[c].cp && x[c].pen == y[c].pen;
+        ok = ok && s.wrapped_abs(r) == t.wrapped_abs(r);
+    }
+    check(ok, "paint_lines: history and screen land as they were, soft wraps kept");
+}
+
+// Panes: paint_rows at an offset and a width never touches outside them.
+void test_pane() {
+    term::Model a = model(10, 3);
+    (void)term::feed_output(a, "pane");
+    term::Model big = model(30, 5);
+    (void)term::feed_output(big, std::string(150, '.'));  // a full screen of dots
+    std::string paint;
+    term::paint_rows(paint, a.screen, 0, 2, 1, 5);
+    (void)term::feed_output(big, paint);
+    const auto row1 = big.screen.row(Row{1});
+    bool ok = row1[4].cp == U'.' && row1[5].cp == U'p' && row1[9].cp == U' ' && row1[14].cp == U' ' && row1[15].cp == U'.';
+    check(ok, "paint_rows at an offset: the pane is drawn, its neighbours untouched");
+}
+
+// Random streams: whatever a program writes, the painted screen reads back
+// the same. Deterministic seeds so a failure reproduces.
+void test_random() {
+    static constexpr std::string_view pieces[] = {
+        "a",       "word ",       "界",          "e\xcc\x81",    "\r\n",        "\x1b[1m",       "\x1b[0m",
+        "\x1b[31m", "\x1b[38;5;123m", "\x1b[48;2;9;8;7m", "\x1b[4:3m", "\x1b[7m", "\x1b[H", "\x1b[3;7H",
+        "\x1b[K",  "\x1b[2J",     "\x1b[A",       "\x1b[5C",      "\t",          "\x1b]8;;u1\x1b\\", "\x1b]8;;\x1b\\",
+        "\x1b[?25l", "\x1b[?25h", "\x1b[?1000h",  "\x1b[?1006h",  "\x1b[?2004h", "\x1b[>3u",       "\x1b[<u",
+        "\x1b[2 q", "👍",        "\x1b[L",       "\x1b[2M",      "\x1b[3@",     "\x1b[P",
+    };
+    for (unsigned seed = 1; seed <= 200; ++seed) {
+        std::mt19937 rng{seed};
+        std::string in;
+        for (int i = 0; i < 300; ++i) in += pieces[rng() % std::size(pieces)];
+        char what[40];
+        std::snprintf(what, sizeof what, "random stream, seed %u", seed);
+        const int before = failures;
+        roundtrip(in, what, 23, 7);
+        if (failures != before) {
+            std::printf("  input: %s\n", show(in).c_str());
+            return;
+        }
+    }
+}
+
+// ── relay helpers ───────────────────────────────────────────────────────────
+
+void test_sequence() {
+    using vt::sequence_length;
+    check(sequence_length("\x1b[1;2H...") == 6, "CSI ends at its final byte");
+    check(sequence_length("\x1b[1;2") == 0, "an unfinished CSI is incomplete");
+    check(sequence_length("\x1b]0;title\a.") == 10, "OSC ends at BEL");
+    check(sequence_length("\x1b]0;title\x1b\\") == 11, "OSC ends at ST");
+    check(sequence_length("\x1b]0;title\x1b") == 0, "OSC whose ST hasn't arrived is incomplete");
+    check(sequence_length("\x1bP$qm\x1b\\") == 7, "DCS ends at ST");
+    check(sequence_length("\x1b(B") == 3, "ESC ( B");
+    check(sequence_length("\x1b\x1b[A") == 1, "ESC ESC: the first was abandoned");
+    check(sequence_length("\x1b" "7") == 2, "ESC 7");
+    check(sequence_length("\x1b[1\n") == 3, "a control byte ends a malformed CSI");
+    // a stream split anywhere is cut at the same places
+    const std::string_view s = "\x1b[38;2;1;2;3m\x1b]8;;x\x1b\\";
+    for (std::size_t k = 1; k < 13; ++k) check(sequence_length(s.substr(0, k)) == 0, "every prefix of a CSI is incomplete");
+    check(vt::incomplete_utf8_tail("ab\xe7\x95") == 2, "two bytes of a three-byte character held");
+    check(vt::incomplete_utf8_tail("ab\xe7\x95\x8c") == 0, "a whole character isn't held");
+
+    const auto c = vt::split_csi("\x1b[?1049;2004h");
+    check(c.marker == '?' && c.params == "1049;2004" && c.final == 'h' && c.intermediates.empty(), "split a private CSI");
+    check(vt::param(c.params, 1) == 2004 && vt::param(c.params, 2, -1) == -1, "params by index, default when absent");
+    check(vt::param("4:3;5", 0) == 4, "a sub-parameter list reads as its first");
+    check(vt::split_csi("\x1b[2 q").intermediates == " ", "intermediates");
+
+    check(vt::is_query("\x1b[c") && vt::is_query("\x1b[>c") && vt::is_query("\x1b[6n") && vt::is_query("\x1b[?2004$p") &&
+              vt::is_query("\x1b[>q") && vt::is_query("\x1b[?u") && vt::is_query("\x1b[18t") && vt::is_query("\x1bP$qm\x1b\\") &&
+              vt::is_query("\x1b]11;?\a") && vt::is_query("\x1b]52;c;?\x1b\\"),
+          "queries are queries");
+    check(!vt::is_query("\x1b[1m") && !vt::is_query("\x1b[>4;2m") && !vt::is_query("\x1b[>1u") && !vt::is_query("\x1b[8;24;80t") &&
+              !vt::is_query("\x1b]11;#000000\a") && !vt::is_query("\x1b]0;title?\a") && !vt::is_query("\x1b[?1049h") &&
+              !vt::is_query("\x1b[22;0t"),
+          "settings are not queries");
+    check(!vt::is_query("\x1b[8;24;80t") && !vt::is_query("\x1b[2t"), "window changes (resize, iconify) are not queries");
+}
+
+std::string mouse(MouseReport r, MouseTracking t, MouseEncoding e) {
+    MouseBuf buf;
+    const auto s = encode_mouse(r, MouseContext{t, e}, buf);
+    return std::string(s.data(), s.size());
+}
+
+void test_mouse() {
+    using T = MouseTracking;
+    using E = MouseEncoding;
+    check(mouse({0, 10, 5, false}, T::normal, E::sgr) == "\x1b[<0;10;5M", "SGR press");
+    check(mouse({0, 10, 5, true}, T::normal, E::sgr) == "\x1b[<0;10;5m", "SGR release");
+    check(mouse({0, 10, 5, false}, T::normal, E::legacy) == "\x1b[M *%", "legacy press");
+    check(mouse({0, 10, 5, true}, T::normal, E::legacy) == "\x1b[M#*%", "legacy release is button 3");
+    check(mouse({64, 1, 1, false}, T::normal, E::legacy) == "\x1b[M`!!", "legacy wheel");
+    check(mouse({0, 10, 5, true}, T::normal, E::urxvt) == "\x1b[35;10;5M", "urxvt release");
+    check(mouse({0, 300, 5, false}, T::normal, E::legacy).empty(), "legacy can't say column 300: nothing");
+    check(mouse({0, 300, 5, false}, T::normal, E::utf8) == "\x1b[M \xc5\x8c%", "UTF-8 mode can");
+    check(mouse({32, 3, 3, false}, T::normal, E::sgr).empty(), "normal mode: no motion");
+    check(mouse({32, 3, 3, false}, T::button, E::sgr) == "\x1b[<32;3;3M", "button mode: drag");
+    check(mouse({35, 3, 3, false}, T::button, E::sgr).empty(), "button mode: no bare motion");
+    check(mouse({35, 3, 3, false}, T::any, E::sgr) == "\x1b[<35;3;3M", "any mode: bare motion");
+    check(mouse({4 + 0, 3, 3, false}, T::x10, E::legacy) == "\x1b[M ##", "X10: no modifiers");
+    check(mouse({0, 3, 3, true}, T::x10, E::legacy).empty(), "X10: no releases");
+    check(mouse({0, 3, 3, false}, T::off, E::sgr).empty(), "off: nothing");
+
+    // the Screen says what the program asked for
+    term::Model m = model(10, 3);
+    (void)term::feed_output(m, "\x1b[?1002h\x1b[?1006h");
+    const MouseContext ctx = m.screen.mouse_context();
+    check(ctx.tracking == T::button && ctx.encoding == E::sgr, "mouse_context follows DECSET");
+}
+
+}  // namespace
+
+int main() {
+    test_cells();
+    test_modes();
+    test_lines();
+    test_pane();
+    test_random();
+    test_sequence();
+    test_mouse();
+    if (failures) {
+        std::printf("%d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("paint: every screen painted reads back the same; sequence + mouse encoding ok\n");
+    return 0;
+}

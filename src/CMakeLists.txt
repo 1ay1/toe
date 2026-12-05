@@ -20,7 +20,9 @@ add_library(toe
   term/sbquery.cpp
   term/redact.cpp
   term/graphics.cpp
-  input/keymap.cpp)
+  term/paint.cpp
+  input/keymap.cpp
+  input/mouse.cpp)
 
 # Canonical namespaced alias, plus a back-compat alias for consumers that still
 # say toe::core (there is only one target — the engine IS toe).

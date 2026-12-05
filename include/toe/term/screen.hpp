@@ -22,6 +22,7 @@
 
 #include "toe/core/tea.hpp"
 #include "toe/core/types.hpp"
+#include "toe/input/mouse.hpp"
 #include "toe/term/graphics.hpp"
 #include "toe/term/cell.hpp"
 #include "toe/term/palette.hpp"
@@ -289,6 +290,20 @@ public:
     enum class MouseMode { off, x10, normal, button, any };
     [[nodiscard]] MouseMode mouse_mode() const noexcept { return mouse_mode_; }
     [[nodiscard]] bool mouse_sgr() const noexcept { return mouse_sgr_; }
+    // What the app asked of the mouse, as encode_mouse (toe/input/mouse.hpp)
+    // takes it: a host forwarding a click into this terminal spells it so.
+    [[nodiscard]] MouseContext mouse_context() const noexcept {
+        MouseContext c;
+        switch (mouse_mode_) {
+            case MouseMode::off: c.tracking = MouseTracking::off; break;
+            case MouseMode::x10: c.tracking = MouseTracking::x10; break;
+            case MouseMode::normal: c.tracking = MouseTracking::normal; break;
+            case MouseMode::button: c.tracking = MouseTracking::button; break;
+            case MouseMode::any: c.tracking = MouseTracking::any; break;
+        }
+        c.encoding = static_cast<MouseEncoding>(mouse_encoding_);
+        return c;
+    }
     // Passive mouse tracking (DECSET 2029, Contour's vt-extensions): mouse
     // events reported, but the wheel and selection stay the terminal's. A
     // capability a host turns on (`set_passive_mouse_capable`); off, the mode
@@ -932,6 +947,8 @@ public:
         if (!focus_events_) return {};
         return focused ? "\x1b[I" : "\x1b[O";
     }
+    // Whether the app asked for focus reports (DEC 1004).
+    [[nodiscard]] bool focus_reporting() const noexcept { return focus_events_; }
 
     // Inline images (kitty graphics protocol). The renderer reads placements
     // and image pixels to draw them over the grid.
