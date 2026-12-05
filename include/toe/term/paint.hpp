@@ -117,6 +117,21 @@ void paint_modes(std::string &out, const Screen &s);
 /// away from the top-left corner.
 void place_cursor(std::string &out, const Screen &s, int top = 0, int left = 0);
 
+/// A known state to draw in, from whatever the Screen left: cursor hidden,
+/// insert off, margins and origin mode off, ASCII in GL, plain pen, no link
+/// open. Only what isn't so already is sent. The scroll region is left as
+/// it is (setting it homes the cursor); draw with absolute positions.
+void neutral_state(std::string &out, const Screen &s);
+
+/// Back from neutral_state() to exactly where the Screen is: margins,
+/// origin mode, the cursor -- with its pending wrap re-created the way a
+/// terminal makes one, by writing the last column's glyph again -- pen,
+/// open link, insert mode, character sets, cursor visibility. A host
+/// drawing between a program's bytes calls the pair around its own drawing
+/// and the program never knows: its next byte lands where it would have.
+/// Unlike DECSC/DECRC this doesn't touch the program's saved-cursor slot.
+void paint_cursor_state(std::string &out, const Screen &s);
+
 /// CUP to 0-based (row, col).
 void move_to(std::string &out, int row, int col);
 

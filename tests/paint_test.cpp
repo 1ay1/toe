@@ -191,7 +191,44 @@ void test_random() {
     }
 }
 
-// ── relay helpers ───────────────────────────────────────────────────────────
+// ── drawing between a program's bytes ───────────────────────────────────────
+// A host draws its own UI between a program's output: neutral_state, its
+// drawing, paint_cursor_state. The program's next bytes must land exactly
+// as if nothing had happened -- checked by sending the same tail with and
+// without an interruption and comparing the screens.
+void interrupted(std::string_view head, std::string_view tail, const char *what) {
+    term::Model clean = model(20, 6), real = model(20, 6);
+    (void)term::feed_output(clean, head);
+    (void)term::feed_output(clean, tail);
+    // the real terminal: the program's head, then the host's drawing, then the tail
+    term::Model mirror = model(20, 6);
+    (void)term::feed_output(mirror, head);
+    std::string between;
+    term::neutral_state(between, mirror.screen);
+    between += "\x1b[6;1H\x1b[44mHOST UI\x1b[0m";  // the host draws on the last row...
+    term::paint_rows(between, mirror.screen, 5, 5);  // ...and puts back what was under it
+    term::paint_cursor_state(between, mirror.screen);
+    (void)term::feed_output(real, head);
+    (void)term::feed_output(real, between);
+    (void)term::feed_output(real, tail);
+    same_screen(clean, real, what);
+}
+
+void test_interruptions() {
+    interrupted("hello", " world", "plain text continues");
+    interrupted("\x1b[1;31mred", " still red", "the pen survives");
+    interrupted(std::string(20, 'x'), "y", "a pending wrap survives");
+    interrupted(std::string(18, 'x') + "界", "y", "a pending wrap after a wide glyph survives");
+    interrupted("\x1b[2;4r\x1b[?6h\x1b[2;3Hin region", " more\n\nscroll", "origin mode and region survive");
+    interrupted("\x1b[?69h\x1b[3;10s\x1b[2;5Hmargins", " text that wraps at the margin", "left/right margins survive");
+    interrupted("\x1b[4habc\x1b[1G", "Z", "insert mode survives");
+    interrupted("\x1b(0lqk", "x", "DEC graphics in G0 survives");
+    interrupted("\x1b)0\x0elq", "k\x0fA", "G1 shifted in survives");
+    interrupted("\x1b]8;;https://x\x1b\\li", "nk\x1b]8;;\x1b\\", "an open hyperlink survives");
+    interrupted("\x1b[?25lhidden", "!", "a hidden cursor stays hidden");
+}
+
+// ── relay helpers ─────────────────────────────────────────────────────────────────────────
 
 void test_sequence() {
     using vt::sequence_length;
@@ -268,6 +305,7 @@ int main() {
     test_lines();
     test_pane();
     test_random();
+    test_interruptions();
     test_sequence();
     test_mouse();
     if (failures) {

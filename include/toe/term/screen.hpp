@@ -471,6 +471,32 @@ public:
     // read/snapshot never captures a torn, half-drawn frame.
     [[nodiscard]] bool sync_active() const noexcept { return sync_output_; }
 
+    // Where writing would happen next and how: the cursor, the pen, the
+    // deferred wrap, and every mode that changes what the next byte does
+    // (origin, autowrap, insert, the margins, the character sets). Everything
+    // DECSC saves, and the margins it doesn't. paint_cursor_state()
+    // (toe/term/paint.hpp) puts a real terminal back into it.
+    struct CursorState {
+        Pos pos{};
+        Pen pen{};
+        bool wrap_pending = false;
+        bool origin = false;       // DECOM
+        bool autowrap = true;      // DECAWM
+        bool insert = false;       // IRM
+        bool visible = true;       // DECTCEM
+        std::int32_t top = 0, bottom = 0;  // the scroll region (DECSTBM), 0-based inclusive
+        bool lr_margins = false;   // DECLRMM
+        std::int32_t left = 0, right = 0;  // DECSLRM, 0-based inclusive
+        bool g0_graphics = false, g1_graphics = false;  // DEC special graphics designated
+        bool use_g1 = false;       // SO: G1 invoked into GL
+        std::uint16_t link = 0;    // the OSC 8 link open for what's written next (link_uri)
+    };
+    [[nodiscard]] CursorState cursor_state() const noexcept {
+        return {cursor_, pen_, wrap_pending_, origin_mode_, autowrap_, insert_mode_, cursor_shown_,
+                scroll_top_, scroll_bottom_, lr_margins_, scroll_left_, scroll_right_,
+                charset_g0_ == Charset::DecGraphics, charset_g1_ == Charset::DecGraphics, charset_use_g1_, cur_link_};
+    }
+
     // Per-row damage token for the renderer's cache. Returns a 64-bit value
     // that changes iff viewport row `vrow`'s displayed content changed since
     // last frame — letting the renderer skip re-fingerprinting untouched rows.

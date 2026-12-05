@@ -237,4 +237,55 @@ void place_cursor(std::string &out, const Screen &s, int top, int left) {
     move_to(out, top + std::min<int>(c.row.v, s.size().rows - 1), left + std::min<int>(c.col.v, s.size().cols - 1));
 }
 
+void neutral_state(std::string &out, const Screen &s) {
+    const Screen::CursorState st = s.cursor_state();
+    out += "\x1b[?25l";
+    if (st.insert) out += "\x1b[4l";
+    if (st.lr_margins) out += "\x1b[?69l";
+    if (st.origin) out += "\x1b[?6l";
+    if (st.link) out += "\x1b]8;;\x1b\\";
+    out += "\x1b(B\x0f\x1b[0m";
+}
+
+void paint_cursor_state(std::string &out, const Screen &s) {
+    const Screen::CursorState st = s.cursor_state();
+    const int row = st.pos.row.v, col = st.pos.col.v;  // 0-based, absolute
+    if (st.lr_margins) {
+        out += "\x1b[?69h\x1b[";
+        num(out, st.left + 1);
+        out.push_back(';');
+        num(out, st.right + 1);
+        out.push_back('s');
+    }
+    if (st.origin) out += "\x1b[?6h";  // (homes the cursor: placed next)
+    // CUP is relative to the region / margins in origin mode
+    const int top = st.origin ? st.top : 0, left = st.origin && st.lr_margins ? st.left : 0;
+    if (st.wrap_pending && st.autowrap) {
+        // A pending wrap can't be set directly: re-create it as a terminal
+        // does, by writing the last column's glyph again (ASCII in GL and
+        // insert off here, so it lands as itself).
+        const auto cells = s.row(Row{row});
+        int at = col;
+        if (at >= 1 && static_cast<std::size_t>(at) < cells.size() && cells[static_cast<std::size_t>(at)].spacer()) --at;
+        move_to(out, row - top, at - left);
+        if (static_cast<std::size_t>(at) < cells.size()) {
+            const Cell &c = cells[static_cast<std::size_t>(at)];
+            sgr(out, c.pen);
+            if (const std::string_view uri = s.link_uri(c.link); !uri.empty()) open_link(out, uri);
+            append_utf8(out, c.cp < 0x20 || c.cp == 0x7f ? U' ' : c.cp);
+            for (const char32_t mk : s.marks_of(c)) append_utf8(out, mk);
+            if (c.link) out += "\x1b]8;;\x1b\\";
+        }
+    } else {
+        move_to(out, row - top, col - left);
+    }
+    sgr(out, st.pen);
+    if (const std::string_view uri = s.link_uri(st.link); !uri.empty()) open_link(out, uri);
+    if (st.insert) out += "\x1b[4h";
+    out += st.g0_graphics ? "\x1b(0" : "\x1b(B";
+    out += st.g1_graphics ? "\x1b)0" : "\x1b)B";
+    out += st.use_g1 ? '\x0e' : '\x0f';
+    if (st.visible) out += "\x1b[?25h";
+}
+
 }  // namespace toe::term
