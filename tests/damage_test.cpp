@@ -86,6 +86,7 @@ int main() {
         "\x1b[?1049h", "\x1b[?1049l", "\x1b[?47h", "\x1b[?47l", "\x1b" "c", "\x1b#8", "\x1b[H", "\x1b[5;3H",
         "\x1b[31m", "\x1b[0m", "\x1b[44m", "\xe4\xb8\xad", "e\xcc\x81", "\x1b]8;;http://x\x1b\\", "\x1b]8;;\x1b\\",
         "\x1b[?69h\x1b[2;9s", "\x1b[?69l", "\x1b[?6h", "\x1b[?6l", "\t", "\b", "\x1b[10C", "\x1b[3A",
+        "\x1b[1;7r", "\x1b[;5r",  // top-anchored: its scrolls go to history, rows below stay put
     };
     for (unsigned seed = 1; seed <= 60; ++seed) {
         std::mt19937 rng{seed};
@@ -109,6 +110,24 @@ int main() {
             }
             check(m, live0, hist0, ver0, he0, m, "random stream", seed, step);
             if (failures > 5) break;
+        }
+    }
+    {   // A region from the top scrolls into history; the row below it (zero's
+        // bar) is put back unchanged, so its version must hold: a moved version
+        // there redraws the bar after every line of a flood.
+        term::Config cfg;
+        cfg.scrollback_lines = 100;
+        term::Model m{cfg, Extent{20, 6}};
+        (void)term::feed_output(m, "\x1b[6;1Hbar\x1b[1;5r\x1b[5;1H");
+        const std::uint64_t v0 = m.screen.row_version(5);
+        (void)term::feed_output(m, "one\r\ntwo\r\nthree\r\n");
+        if (v0 == 0 || m.screen.row_version(5) != v0) {
+            std::printf("FAIL top-anchored scroll moved the version of the row below it\n");
+            ++failures;
+        }
+        if (m.screen.history_rows() != 3) {
+            std::printf("FAIL top-anchored scroll: %lld history rows, want 3\n", static_cast<long long>(m.screen.history_rows()));
+            ++failures;
         }
     }
     std::printf(failures ? "damage: %d FAILURES\n" : "damage: PASS\n", failures);

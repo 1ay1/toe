@@ -1353,7 +1353,11 @@ void Screen::scroll_up(std::int32_t n) {
                     line_attr_[static_cast<std::size_t>(r)] = LineAttr::normal;
             }
         }
-        stamp_all();
+        // Rows below a top-anchored region were put back as they were: not
+        // changed (zero's bar lives there -- stamping it redrew the bar after
+        // every line of a flood, 600 bytes a frame).
+        if (top_anchored) stamp_range(0, scroll_bottom_);
+        else stamp_all();
         touch();
         return;
     }
