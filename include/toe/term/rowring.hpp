@@ -37,6 +37,13 @@
 
 #include "toe/core/target.hpp"
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#define TOE_HUGE_ARENA 1
+#else
+#define TOE_HUGE_ARENA 0
+#endif
+
 #include "toe/term/cell.hpp"
 
 namespace toe::term {
@@ -83,7 +90,7 @@ public:
         if (n > cap_ || n < cap_ / 2) {
             release();
             const std::size_t want = n + n / 8;
-            if (want != 0) p_ = std::allocator<Cell>{}.allocate(want);
+            if (want != 0) p_ = allocate(want);
             cap_ = want;
         }
         n_ = n;
@@ -109,9 +116,42 @@ public:
 
 private:
     void release() noexcept {
-        if (p_ != nullptr) std::allocator<Cell>{}.deallocate(p_, cap_);
+        if (p_ != nullptr) deallocate(p_, cap_);
         p_ = nullptr;
         n_ = init_ = cap_ = 0;
+    }
+    // A scrollback's arena is tens of MB, filled as lines arrive: with 4 KB
+    // pages a flood into a new screen takes a fault every 170 cells. Large
+    // ones are mapped on a 2 MB boundary and offered as huge pages (Linux
+    // THP), a fault per 2 MB; small ones come from the heap as before.
+    static constexpr std::size_t kHuge = std::size_t{2} << 20;
+    static Cell *allocate(std::size_t cells) {
+#if TOE_HUGE_ARENA
+        const std::size_t bytes = cells * sizeof(Cell);
+        if (bytes >= 4 * kHuge) {
+            const std::size_t len = (bytes + kHuge - 1) / kHuge * kHuge;
+            void *raw = ::mmap(nullptr, len + kHuge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw != MAP_FAILED) {
+                auto at = (reinterpret_cast<std::uintptr_t>(raw) + kHuge - 1) & ~(kHuge - 1);
+                const std::size_t head = at - reinterpret_cast<std::uintptr_t>(raw);
+                if (head) ::munmap(raw, head);
+                if (kHuge - head) ::munmap(reinterpret_cast<void *>(at + len), kHuge - head);
+                ::madvise(reinterpret_cast<void *>(at), len, MADV_HUGEPAGE);
+                return reinterpret_cast<Cell *>(at);
+            }
+        }
+#endif
+        return std::allocator<Cell>{}.allocate(cells);
+    }
+    static void deallocate(Cell *p, std::size_t cells) noexcept {
+#if TOE_HUGE_ARENA
+        const std::size_t bytes = cells * sizeof(Cell);
+        if (bytes >= 4 * kHuge) {
+            ::munmap(p, (bytes + kHuge - 1) / kHuge * kHuge);
+            return;
+        }
+#endif
+        std::allocator<Cell>{}.deallocate(p, cells);
     }
     Cell *p_ = nullptr;
     std::size_t n_ = 0, init_ = 0, cap_ = 0;   // cap_: allocated cells (>= n_)
@@ -342,10 +382,15 @@ public:
         // so the next line's blank + write overlap the misses instead of
         // stalling on each one -- the dominant cost of output once the
         // scrollback is full.
-        prefetch_slot(head_);
+        // A few rows ahead, not the next one: a cold row takes longer to
+        // arrive than writing one line does, so asking just in time stalls.
+        std::size_t ahead = head_ + kPrefetchAhead;
+        while (ahead >= cap_slots_) ahead -= cap_slots_;  // (once, but for a ring of < 8 rows)
+        prefetch_slot(ahead);
         return newbot;
     }
 
+    static constexpr std::size_t kPrefetchAhead = 8;
     void prefetch_slot(std::size_t slot) const noexcept {
         // Short rows (a few cells: `yes`, short log lines) are one or two
         // lines the hardware prefetcher already handles; prefetching them is

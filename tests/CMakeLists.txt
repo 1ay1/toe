@@ -125,3 +125,9 @@ add_executable(resize_bench EXCLUDE_FROM_ALL resize_bench.cpp)
 target_link_libraries(resize_bench PRIVATE toe::toe)
 add_executable(prof_bench EXCLUDE_FROM_ALL prof_bench.cpp)
 target_link_libraries(prof_bench PRIVATE toe::toe)
+
+add_executable(flood_bench EXCLUDE_FROM_ALL flood_bench.cpp)
+target_link_libraries(flood_bench PRIVATE toe::toe)
+
+add_executable(scroll_cost EXCLUDE_FROM_ALL scroll_cost.cpp)
+target_link_libraries(scroll_cost PRIVATE toe::toe)
