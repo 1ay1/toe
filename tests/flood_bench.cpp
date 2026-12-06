@@ -4,9 +4,11 @@
 // Best of 5. Usage: flood_bench <file> [cols rows]
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "toe/term/update.hpp"
 
@@ -17,7 +19,16 @@ int main(int argc, char** argv) {
     ss << f.rdbuf();
     const std::string data = ss.str();
     const int cols = argc > 3 ? std::atoi(argv[2]) : 120, rows = argc > 3 ? std::atoi(argv[3]) : 40;
-    for (const int sb : {10000, 0}) {
+    std::vector<int> sbs = {10000, 0};
+    if (const char* e = std::getenv("FB_SB")) {  // e.g. FB_SB=10000,1000,100,0
+        sbs.clear();
+        for (std::string_view s = e; !s.empty();) {
+            const auto c = s.find(',');
+            sbs.push_back(std::atoi(std::string(s.substr(0, c)).c_str()));
+            s = c == s.npos ? std::string_view{} : s.substr(c + 1);
+        }
+    }
+    for (const int sb : sbs) {
         double best = 1e9;
         for (int r = 0; r < 5; ++r) {
             toe::term::Config cfg;

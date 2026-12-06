@@ -384,12 +384,17 @@ public:
         // scrollback is full.
         // A few rows ahead, not the next one: a cold row takes longer to
         // arrive than writing one line does, so asking just in time stalls.
-        std::size_t ahead = head_ + kPrefetchAhead;
-        while (ahead >= cap_slots_) ahead -= cap_slots_;  // (once, but for a ring of < 8 rows)
-        prefetch_slot(ahead);
+        // A ring that fits in L2 (a mirror with no scrollback) is already
+        // hot: prefetching it is pure overhead (7% of a flood, measured).
+        if (cap_slots_ * static_cast<std::size_t>(cols_) * sizeof(Cell) > kCacheResident) {
+            std::size_t ahead = head_ + kPrefetchAhead;
+            while (ahead >= cap_slots_) ahead -= cap_slots_;  // (once, but for a ring of < 8 rows)
+            prefetch_slot(ahead);
+        }
         return newbot;
     }
 
+    static constexpr std::size_t kCacheResident = std::size_t{1} << 20;
     static constexpr std::size_t kPrefetchAhead = 8;
     void prefetch_slot(std::size_t slot) const noexcept {
         // Short rows (a few cells: `yes`, short log lines) are one or two
