@@ -770,14 +770,23 @@ void Screen::put_ascii_run(std::string_view ascii) {
                 Cell *after = cell_ptr(cursor_.row, Col{endc});
                 if (after->width == 0) *after = blank_cell();
             }
-            // One template cell (pen, width, link) built once per span; each
-            // cell is then a 24-byte trivially-copyable store plus its char --
-            // not a Cell constructed field by field through the Color variants.
-            Cell tmpl{U' ', pen_, 1, 0, cur_link_};
-            const char *src = ascii.data() + i;
-            for (std::size_t k = 0; k < take; ++k) {
-                tmpl.cp = static_cast<char32_t>(static_cast<unsigned char>(src[k]));
-                std::memcpy(static_cast<void *>(base + k), &tmpl, sizeof(Cell));
+            // One template cell (pen, width, link) built once per span, held
+            // in three registers; each cell is three 8-byte stores with its
+            // char merged into the first word (cp is the low 4 bytes). Not a
+            // template on the stack patched per cell: a 4-byte store then a
+            // 16-byte reload of it can't be store-forwarded, ~12 cycles a cell.
+            const Cell tmpl{U' ', pen_, 1, 0, cur_link_};
+            static_assert(offsetof(Cell, cp) == 0 && sizeof(Cell) == 3 * sizeof(std::uint64_t));
+            std::uint64_t w[3];
+            std::memcpy(w, &tmpl, sizeof w);
+            const std::uint64_t hi = w[0] & ~std::uint64_t{0xffffffff};
+            const unsigned char *src = reinterpret_cast<const unsigned char *>(ascii.data() + i);
+            auto *dst = reinterpret_cast<unsigned char *>(base);
+            for (std::size_t k = 0; k < take; ++k, dst += sizeof(Cell)) {
+                const std::uint64_t w0 = hi | src[k];
+                std::memcpy(dst, &w0, 8);
+                std::memcpy(dst + 8, &w[1], 8);
+                std::memcpy(dst + 16, &w[2], 8);
             }
             ring_.note_used(r, endc + (endc < size_.cols ? 1 : 0));
             last_char_ = static_cast<char32_t>(ascii[i + take - 1]);
