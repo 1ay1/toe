@@ -41,7 +41,7 @@ namespace toe {
 /// anywhere else it is nothing (a hint may always be dropped).
 inline void prefetch_for_write([[maybe_unused]] const void *p) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
-    __builtin_prefetch(p, 1, 0);
+    __builtin_prefetch(p, 1, 3);  // (for write, kept: the next line is written right after)
 #elif TOE_ISA_SSE2
     _mm_prefetch(static_cast<const char *>(p), _MM_HINT_NTA);
 #endif
