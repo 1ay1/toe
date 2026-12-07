@@ -286,6 +286,13 @@ void handle_osc(Model &m, std::string_view d, Cmds &out, std::int64_t now_ms, bo
         // reads m.working_dir to spawn new tabs/splits in the same place; the
         // command log snapshots it per prompt for per-block cwd context.
         m.working_dir = std::string{d.substr(2)};
+    } else if (d.starts_with("9;9;")) {
+        // OSC 9;9: ConEmu's (and Windows Terminal's) working directory, a
+        // plain path, often quoted -- what PowerShell and cmd prompts send on
+        // Windows, where OSC 7 is rare.
+        std::string_view p = d.substr(4);
+        if (p.size() >= 2 && p.front() == '"' && p.back() == '"') p = p.substr(1, p.size() - 2);
+        if (!p.empty()) m.working_dir = std::string{p};
     } else if (d == "133;A" || d.starts_with("133;A;")) {
         // FTCS_PROMPT: a new prompt begins — open a fresh command block, tagged
         // with the cwd known so far.

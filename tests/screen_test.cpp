@@ -1162,6 +1162,9 @@ int main() {
         term::Model m{term::Config{}, Extent{10, 3}};
         (void)term::feed_output(m, "\x1b]7;file:///home/u/proj\x1b\\");
         expect(m.working_dir == "file:///home/u/proj", "OSC 7 records working directory");
+        (void)term::feed_output(m, "\x1b]9;9;\"C:\\Users\\u\\proj\"\x1b\\");
+        expect(m.working_dir == "C:\\Users\\u\\proj", "OSC 9;9 records a Windows working directory, unquoted");
+        (void)term::feed_output(m, "\x1b]7;file:///home/u/proj\x1b\\");
         (void)term::feed_output(m, "\x1b]133;A\x1b\\");
         expect(m.shell_zone == term::Model::ShellZone::prompt, "OSC 133;A -> prompt zone");
         (void)term::feed_output(m, "\x1b]133;C\x1b\\");
