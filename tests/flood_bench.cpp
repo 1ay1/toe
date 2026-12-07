@@ -34,6 +34,8 @@ int main(int argc, char** argv) {
             toe::term::Config cfg;
             cfg.scrollback_lines = sb;
             toe::term::Model m{cfg, toe::Extent{cols, rows}};
+            if (std::getenv("FB_REGION"))  // as zero's client: a region leaving the last row (its bar) out
+                (void)toe::term::feed_output(m, "\x1b[1;" + std::to_string(rows - 1) + "r");
             const auto t0 = std::chrono::steady_clock::now();
             for (std::size_t i = 0; i < data.size(); i += 65536)
                 (void)toe::term::feed_output(m, std::string_view(data).substr(i, 65536));

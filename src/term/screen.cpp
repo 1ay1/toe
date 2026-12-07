@@ -1344,9 +1344,15 @@ void Screen::scroll_up(std::int32_t n) {
         }
         if (top_anchored) {
             // The full-screen scroll moved the rows below the region up by n
-            // and opened blanks at the very bottom: rotate that tail back down
-            // so the blanks land at the region's bottom instead.
-            ring_.rotate_view_down(scroll_bottom_ - n + 1, size_.rows - 1, n);
+            // and opened blanks at the very bottom. Put the tail back: each
+            // of its rows down by n (bottom first: a row is read before
+            // anything lands on it), then blank the n rows that open at the
+            // region's bottom. A copy and a blank a row -- not a rotation
+            // through a scratch row, three copies a row, on every line of a
+            // flood under zero's bar (45% of its mirror's time).
+            const std::int32_t tail = size_.rows - 1 - scroll_bottom_;
+            for (std::int32_t t = tail - 1; t >= 0; --t) ring_.copy_view_row(scroll_bottom_ + 1 + t, scroll_bottom_ - n + 1 + t);
+            for (std::int32_t r = scroll_bottom_ - n + 1; r <= scroll_bottom_; ++r) ring_.blank_view_row(r, blank);
             if (!below_attr.empty()) {
                 std::copy(below_attr.begin(), below_attr.end(), line_attr_.begin() + scroll_bottom_ + 1);
                 for (std::int32_t r = scroll_bottom_ - n + 1; r <= scroll_bottom_; ++r)
