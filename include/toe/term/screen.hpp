@@ -310,6 +310,20 @@ public:
     // is unknown to DECRQM and ignored, as in most terminals.
     [[nodiscard]] bool passive_mouse() const noexcept { return passive_mouse_; }
     void set_passive_mouse_capable(bool on) noexcept { passive_mouse_capable_ = on; if (!on) passive_mouse_ = false; }
+    // Mouse pointer shape (OSC 22, kitty's spec, xterm-compatible): a stack
+    // per screen (main, alternate); the top is the shape the program wants
+    // over the terminal, "" when it left it to the terminal. Names are kept
+    // as sent (CSS names, or xterm's X11 cursor-font aliases): the host maps.
+    [[nodiscard]] const std::string& pointer_shape() const noexcept {
+        static const std::string none;
+        const auto& s = pointer_stack_[on_alt_ ? 1 : 0];
+        return s.empty() ? none : s.back();
+    }
+    // One OSC 22 payload (after "22;"): set (= or bare), push (>), pop (<),
+    // query (?: returns the reply payload, else ""). `known` says whether a
+    // name is a shape the host can show (for queries).
+    std::string pointer_osc(std::string_view payload, bool (*known)(std::string_view));
+    [[nodiscard]] std::uint64_t pointer_version() const noexcept { return pointer_version_; }
     // Bracketed paste (CSI ?2004): wrap pasted text in ESC[200~ / ESC[201~.
     [[nodiscard]] bool bracketed_paste() const noexcept { return bracketed_paste_; }
     // DECCKM (CSI ?1): cursor/nav keys send SS3 (ESC O A) instead of CSI
@@ -830,6 +844,8 @@ private:
     bool in_band_resize_{false};    // ?2048: report resizes in-band
     bool passive_mouse_{false};     // ?2029: passive mouse tracking
     bool passive_mouse_capable_{false};
+    std::vector<std::string> pointer_stack_[2]{};   // OSC 22: main, alternate
+    std::uint64_t pointer_version_{0};
     // Window/icon title stacks (CSI 22/23 t).
     struct TitleEntry {
         std::optional<std::string> window, icon;

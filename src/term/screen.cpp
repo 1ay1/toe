@@ -3061,6 +3061,9 @@ void Screen::esc(const vt::EscDispatch &d) {
             protect_kind_ = Protect::off;
             title_hex_ = title_set_hex_ = title_utf8_ = false;
             title_stack_.clear();
+            pointer_stack_[0].clear();   // OSC 22: a reset empties both shape stacks
+            pointer_stack_[1].clear();
+            ++pointer_version_;
             saved_modes_.clear();
             sgr_stack_.clear();
             saved_[0] = saved_[1] = SavedCursor{};
@@ -3738,6 +3741,63 @@ std::string Screen::text_between_abs(std::int64_t row0, std::int64_t row1,
     // Trim trailing empty lines (unwritten output rows read as blanks).
     while (!out.empty() && out.back() == '\n') out.pop_back();
     return out;
+}
+
+// OSC 22 (kitty's pointer-shape spec): `=`/bare sets the top of the current
+// screen's stack, `>` pushes, `<` pops, `?` queries. A list names fallbacks:
+// the first shape the host knows is taken. An empty set resets to the
+// terminal's own pointer. Stacks are capped (kitty: 16).
+std::string Screen::pointer_osc(std::string_view p, bool (*known)(std::string_view)) {
+    char op = '=';
+    if (!p.empty() && (p[0] == '=' || p[0] == '>' || p[0] == '<' || p[0] == '?')) {
+        op = p[0];
+        p.remove_prefix(1);
+    }
+    auto& st = pointer_stack_[on_alt_ ? 1 : 0];
+    std::vector<std::string_view> names;
+    while (true) {
+        const auto comma = p.find(',');
+        names.push_back(p.substr(0, comma));
+        if (comma == std::string_view::npos) break;
+        p.remove_prefix(comma + 1);
+    }
+    const auto first_known = [&]() -> std::optional<std::string_view> {
+        for (auto n : names)
+            if (!n.empty() && (!known || known(n))) return n;
+        return std::nullopt;
+    };
+    switch (op) {
+    case '?': {
+        std::string reply;
+        for (auto n : names) {
+            if (!reply.empty()) reply += ',';
+            if (n == "__current__") reply += st.empty() || st.back().empty() ? std::string{"0"} : st.back();
+            else if (n == "__default__") reply += "text";
+            else if (n == "__grabbed__") reply += "default";
+            else reply += !n.empty() && (!known || known(n)) ? '1' : '0';
+        }
+        return reply;
+    }
+    case '<':
+        if (!st.empty()) { st.pop_back(); ++pointer_version_; }
+        return {};
+    case '>':
+        if (const auto n = first_known()) {
+            if (st.size() >= 16) st.erase(st.begin());
+            st.emplace_back(*n);
+            ++pointer_version_;
+        }
+        return {};
+    default:
+        if (names.size() == 1 && names[0].empty()) {   // OSC 22 ; ST: back to the terminal's own
+            if (!st.empty()) { st.clear(); ++pointer_version_; }
+        } else if (const auto n = first_known()) {
+            if (st.empty()) st.emplace_back(*n);
+            else st.back() = std::string{*n};
+            ++pointer_version_;
+        }
+        return {};
+    }
 }
 
 } // namespace toe::term

@@ -63,6 +63,9 @@ struct Config {
     // program itself set. A host that owns a real clipboard and wants to
     // expose it (or refuse) turns this off and answers the query itself.
     bool answer_clipboard_queries = true;
+    // OSC 22 pointer shapes the host can show (by name: CSS, or xterm's X11
+    // aliases). Unset: every name is taken (and queries answer 1).
+    bool (*pointer_known)(std::string_view) = nullptr;
     // Programs may ask the terminal to resize (XTWINOPS 4/8/9/10, DECSLPP,
     // DECSNLS, DECSCPP, DECCOLM). A host that can't resize on request (a
     // multiplexer, a tiled window) turns this off; the request is then

@@ -74,6 +74,35 @@ int main() {
            "OSC 17 (highlight bg) sets and reports");
     expect(replies("\x1b]52;c;aGk=\a\x1b]52;c;?\a") == "\x1b]52;c;aGk=\a", "OSC 52 query returns what was set");
 
+    // OSC 22 (kitty's pointer shapes): set, push/pop, fallbacks, query, reset,
+    // one stack per screen, RIS empties them
+    {
+        term::Config pc{};
+        pc.pointer_known = [](std::string_view n) { return n != "bogus"; };
+        term::Model p{pc, Extent{10, 2}};
+        auto said = [&](std::string_view in) {
+            std::string out;
+            for (auto &c : term::feed_output(p, in))
+                if (auto *w = std::get_if<WriteChild>(&c)) out += w->bytes;
+            return out;
+        };
+        (void)said("\x1b]22;grabbing\x1b\\");
+        expect(p.screen.pointer_shape() == "grabbing", "OSC 22 sets the pointer");
+        (void)said("\x1b]22;>bogus,wait\x1b\\");
+        expect(p.screen.pointer_shape() == "wait", "OSC 22 > pushes the first shape the host knows");
+        (void)said("\x1b]22;<\x1b\\");
+        expect(p.screen.pointer_shape() == "grabbing", "OSC 22 < pops back");
+        expect(said("\x1b]22;?pointer,bogus,__current__\a") == "\x1b]22;1,0,grabbing\a", "OSC 22 ? answers support and the current shape");
+        (void)said("\x1b[?1049h");
+        expect(p.screen.pointer_shape().empty(), "the alternate screen has its own (empty) stack");
+        (void)said("\x1b]22;text\x1b\\\x1b[?1049l");
+        expect(p.screen.pointer_shape() == "grabbing", "...and the main screen's comes back with it");
+        (void)said("\x1b]22;\x1b\\");
+        expect(p.screen.pointer_shape().empty(), "OSC 22 with no name resets to the terminal's own");
+        (void)said("\x1b]22;pointer\x1b\\\x1b" "c");
+        expect(p.screen.pointer_shape().empty(), "RIS empties the stacks");
+    }
+
     std::printf(failures ? "xcolor: %d FAILURES\n" : "ok   xcolor: XParseColor-exact specs and the OSC colour paths\n",
                 failures);
     return failures ? 1 : 0;

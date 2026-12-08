@@ -248,6 +248,10 @@ void handle_osc(Model &m, std::string_view d, Cmds &out, std::int64_t now_ms, bo
             m.screen.set_window_title(t);
             out.emplace_back(SetTitle{std::move(t)});
         }
+    } else if (d == "22" || d.starts_with("22;")) {
+        // OSC 22: the mouse pointer's shape (kitty's spec; xterm's bare name)
+        const std::string reply = m.screen.pointer_osc(d.size() > 3 ? d.substr(3) : std::string_view{}, m.cfg.pointer_known);
+        if (!reply.empty()) out.emplace_back(WriteChild{"\x1b]22;" + reply + (bel ? "\a" : "\x1b\\")});
     } else if (d.starts_with("52;")) {
         // OSC 52 ; targets ; base64 | ?  (xterm ManipulateSelectionData).
         // Targets: s p q c 0-7, default "s0". A set is reported to the host
