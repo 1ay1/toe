@@ -40,7 +40,7 @@ const std::regex &secret_patterns() {
 double shannon_entropy(std::string_view s) {
     if (s.empty()) return 0.0;
     std::array<int, 256> freq{};
-    for (unsigned char c : s) ++freq[c];
+    for (const char ch : s) ++freq[static_cast<unsigned char>(ch)];
     double h = 0.0;
     for (int f : freq) {
         if (!f) continue;
@@ -57,7 +57,8 @@ bool looks_like_secret(std::string_view token) noexcept {
     // to catch API keys / hashes / base64 blobs while sparing prose and paths.
     if (token.size() < 20) return false;
     bool has_lower = false, has_upper = false, has_digit = false;
-    for (unsigned char c : token) {
+    for (const char ch : token) {
+        const auto c = static_cast<unsigned char>(ch);
         if (c == ' ' || c == '/' ) return false; // paths / phrases: skip
         if (c >= 'a' && c <= 'z') has_lower = true;
         else if (c >= 'A' && c <= 'Z') has_upper = true;

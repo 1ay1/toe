@@ -307,6 +307,26 @@ int main() {
         for (int i = 0; i < 5; ++i) (void)term::feed_output(n, "\r\nx");
         expect(n.screen.history_rows() == 0, "a region below the top row saves nothing");
     }
+    // ...and a view scrolled back into that history holds still while the
+    // region keeps scrolling (zero's bar below it: the view must not creep
+    // or yank to the bottom, as it doesn't for a full-screen scroll).
+    {
+        term::Model m{term::Config{}, Extent{10, 5}};
+        (void)term::feed_output(m, "\033[5;1HBAR\033[1;4r\033[4;1H");
+        for (int i = 0; i < 30; ++i) (void)term::feed_output(m, "\r\nl" + std::to_string(i));
+        m.screen.scroll(10);
+        const auto top = [&] {
+            std::string t;
+            for (const auto &c : m.screen.row(Row{0})) t += static_cast<char>(c.cp ? c.cp : U' ');
+            while (!t.empty() && t.back() == ' ') t.pop_back();
+            return t;
+        };
+        const std::string before = top();
+        const int off = m.screen.scroll_offset();
+        for (int i = 30; i < 45; ++i) (void)term::feed_output(m, "\r\nl" + std::to_string(i));
+        expect(off == 10 && m.screen.scroll_offset() == off + 15, "under a top-anchored region the scrolled view follows its history");
+        expect(top() == before, "...and shows the same line it did");
+    }
     // DECRQPSR: DECCIR and DECTABSR, byte-exact with xterm.
     {
         term::Model m{term::Config{}, Extent{20, 5}};
