@@ -25,6 +25,7 @@
 #ifndef TOE_TERM_COMMAND_LOG_HPP
 #define TOE_TERM_COMMAND_LOG_HPP
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <optional>
@@ -188,6 +189,18 @@ public:
     void clear() {
         blocks_.clear();
         zone_ = ShellZone::unknown;
+        ++generation_;
+    }
+
+    // Put back blocks a host carried across its own restart (an upgrade that
+    // keeps the shell): rows in the same absolute numbering, newest last.
+    // Ids carry on from the newest, so a block never comes back as "new".
+    void restore(std::deque<CommandBlock> blocks, ShellZone zone) {
+        blocks_ = std::move(blocks);
+        while (blocks_.size() > capacity_) blocks_.pop_front();
+        next_id_ = 0;
+        for (const auto &b : blocks_) next_id_ = std::max(next_id_, b.id);
+        zone_ = zone;
         ++generation_;
     }
 
