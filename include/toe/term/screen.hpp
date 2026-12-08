@@ -800,7 +800,6 @@ private:
     bool deccolm_{false};           // ?3: 132-column mode (reported; host resizes)
     bool decsclm_{false};           // ?4: smooth scroll (reported only)
     bool decscnm_{false};           // ?5: reverse video screen
-    bool decnkm_{false};            // ?66: application keypad (DECNKM alias of DECKPAM)
     bool decbkm_{false};            // ?67: backarrow sends BS
     bool titeinhibit_{false};       // xterm titeInhibit: 47/1047/1049 don't switch
     bool decncsm_{false};           // ?95: DECCOLM doesn't clear
@@ -831,7 +830,6 @@ private:
     bool in_band_resize_{false};    // ?2048: report resizes in-band
     bool passive_mouse_{false};     // ?2029: passive mouse tracking
     bool passive_mouse_capable_{false};
-    bool grapheme_mode_{true};      // ?2027: grapheme clustering (always on; reported)
     // Window/icon title stacks (CSI 22/23 t).
     struct TitleEntry {
         std::optional<std::string> window, icon;

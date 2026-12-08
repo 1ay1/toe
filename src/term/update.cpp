@@ -222,15 +222,15 @@ std::string encode_base64(std::string_view in) {
     std::string out;
     std::size_t i = 0;
     for (; i + 2 < in.size(); i += 3) {
-        const unsigned v = (static_cast<unsigned char>(in[i]) << 16) | (static_cast<unsigned char>(in[i + 1]) << 8) |
-                           static_cast<unsigned char>(in[i + 2]);
+        const unsigned v = (unsigned{static_cast<unsigned char>(in[i])} << 16) | (unsigned{static_cast<unsigned char>(in[i + 1])} << 8) |
+                           unsigned{static_cast<unsigned char>(in[i + 2])};
         out += k[v >> 18]; out += k[(v >> 12) & 63]; out += k[(v >> 6) & 63]; out += k[v & 63];
     }
     if (i + 1 == in.size()) {
-        const unsigned v = static_cast<unsigned char>(in[i]) << 16;
+        const unsigned v = unsigned{static_cast<unsigned char>(in[i])} << 16;
         out += k[v >> 18]; out += k[(v >> 12) & 63]; out += "==";
     } else if (i + 2 == in.size()) {
-        const unsigned v = (static_cast<unsigned char>(in[i]) << 16) | (static_cast<unsigned char>(in[i + 1]) << 8);
+        const unsigned v = (unsigned{static_cast<unsigned char>(in[i])} << 16) | (unsigned{static_cast<unsigned char>(in[i + 1])} << 8);
         out += k[v >> 18]; out += k[(v >> 12) & 63]; out += k[(v >> 6) & 63]; out += '=';
     }
     return out;

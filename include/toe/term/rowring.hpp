@@ -37,7 +37,7 @@
 
 #include "toe/core/target.hpp"
 
-#if defined(__linux__)
+#if TOE_OS_LINUX
 #include <sys/mman.h>
 #define TOE_HUGE_ARENA 1
 #else

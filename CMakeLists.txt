@@ -97,11 +97,17 @@ add_subdirectory(src)
 # Conformance tooling: toe_term runs a program with toe as its terminal (for
 # esctest2, see tools/esctest.sh); toe_dump prints the grid for a byte stream.
 option(TOE_BUILD_TOOLS "Build toe_term and toe_dump" ${_toe_top})
-if(TOE_BUILD_TOOLS AND UNIX)
-  add_executable(toe_term tools/toe_term.cpp)
-  target_link_libraries(toe_term PRIVATE toe::toe util)
-  add_executable(toe_dump tools/toe_dump.cpp)
+if(TOE_BUILD_TOOLS)
+  add_executable(toe_dump tools/toe_dump.cpp)   # portable: bytes in, grid out
   target_link_libraries(toe_dump PRIVATE toe::toe)
+  # toe_term drives a child through forkpty (<pty.h>, libutil): ask for that
+  # capability itself, not the OS's name (one_os_cmake).
+  include(CheckIncludeFileCXX)
+  check_include_file_cxx(pty.h TOE_HAVE_PTY_H)
+  if(TOE_HAVE_PTY_H)
+    add_executable(toe_term tools/toe_term.cpp)
+    target_link_libraries(toe_term PRIVATE toe::toe util)
+  endif()
 endif()
 
 if(TOE_BUILD_TESTS)

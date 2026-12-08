@@ -1893,7 +1893,8 @@ std::string Screen::title_for_report(const std::string &t) const {
     if (!title_hex_) return t;
     static constexpr char kHex[] = "0123456789ABCDEF";
     std::string h;
-    for (unsigned char c : t) {
+    for (const char ch : t) {
+        const auto c = static_cast<unsigned char>(ch);
         h += kHex[c >> 4];
         h += kHex[c & 15];
     }

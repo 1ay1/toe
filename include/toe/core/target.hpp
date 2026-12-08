@@ -30,6 +30,13 @@
 #else
 #define TOE_ISA_AVX2 0
 #endif
+// The OS, where toe needs it: Linux offers transparent huge pages for the
+// scrollback arena (term/rowring.hpp). Always defined, 0 or 1.
+#if defined(__linux__)
+#define TOE_OS_LINUX 1
+#else
+#define TOE_OS_LINUX 0
+#endif
 
 #if !defined(__GNUC__) && !defined(__clang__) && TOE_ISA_SSE2
 #include <xmmintrin.h>
