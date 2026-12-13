@@ -37,6 +37,10 @@ add_executable(paint_test paint_test.cpp)
 target_link_libraries(paint_test PRIVATE toe::toe)
 add_test(NAME paint COMMAND paint_test)
 
+add_executable(pack_test pack_test.cpp)
+target_link_libraries(pack_test PRIVATE toe::toe)
+add_test(NAME pack COMMAND pack_test)
+
 add_executable(graphics_test graphics_test.cpp)
 target_link_libraries(graphics_test PRIVATE toe::toe)
 add_test(NAME graphics COMMAND graphics_test)

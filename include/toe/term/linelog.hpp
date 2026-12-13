@@ -68,6 +68,33 @@ public:
 
     // ── building ────────────────────────────────────────────────────────────
 
+    /// Room for `cells` more cells and `lines` more lines, up front (a host
+    /// loading a whole history at once: one allocation, not a doubling's).
+    void reserve(std::size_t cells, std::size_t lines) {
+        cells_.reserve(cells_.size() + cells);
+        lines_.reserve(lines_.size() + lines);
+        start_.reserve(start_.size() + lines);
+    }
+    /// A line written in place, for a loader: grow() gives room for `n` more
+    /// cells at the end of the log's own (call it once a piece), shrink()
+    /// takes back the last `n`, push_grown() makes the last `len` grown
+    /// cells a line. Nothing is copied twice. (The pointer is good until the
+    /// next grow.)
+    [[nodiscard]] Cell *grow(std::size_t n) {
+        const std::size_t at = cells_.size();
+        cells_.resize(at + n);
+        return cells_.data() + at;
+    }
+    void shrink(std::size_t n) { cells_.resize(cells_.size() - std::min(n, cells_.size())); }
+    [[nodiscard]] Cell *grown_end() noexcept { return cells_.data() + cells_.size(); }
+    std::uint64_t push_grown(std::uint32_t len, bool open, bool wide = true) {
+        Line ln;
+        ln.off = base_ + cells_.size() - len;
+        ln.len = len;
+        ln.wide = wide;
+        return push_line(std::move(ln), open);
+    }
+
     /// Append a new line of copied cells. Returns its id. `wide`: it may
     /// hold a double-width glyph (rows may then end a column early: walked);
     /// false promises it holds none, so rows are plain ceil(len / W).
@@ -196,6 +223,24 @@ public:
     /// Every visible line in order: f(id, len).
     template <class F> void each_line(F &&f) const {
         for (std::size_t i = front_; i < lines_.size(); ++i) f(first_id_ + i, lines_[i].len);
+    }
+    /// Every visible row at the current width, oldest first: f(cells, n, soft)
+    /// -- the row's own cells (no padding: a row a wide glyph cut short is
+    /// short), in place where they lie in one piece, else in `scratch`.
+    /// Sequential, so walking a line is O(its rows), never a lookup per row.
+    template <class F> void each_row(std::vector<Cell> &scratch, F &&f) const {
+        for (std::size_t li = front_; li < lines_.size(); ++li) {
+            const Line &ln = lines_[li];
+            const bool last_open = li + 1 == lines_.size() && open_;
+            const auto cellf = [&](std::uint32_t i) -> const Cell & { return cell(ln, i); };
+            std::uint32_t at = li == front_ && head_rows_ > 0 ? row_off(li, head_rows_) : 0;
+            do {
+                const std::uint32_t take = at < ln.len ? take_at(cellf, ln.len, at, w_) : 0;
+                const bool soft = at + take < ln.len || last_open;
+                f(row_cells(ln, at, take, scratch), take, soft);
+                at += take;
+            } while (at < ln.len);
+        }
     }
     /// Bumps on every change: the history epoch's source.
     [[nodiscard]] std::uint64_t seq() const noexcept { return seq_; }
@@ -361,6 +406,22 @@ private:
         std::size_t slot = static_cast<std::size_t>(ln.off) + static_cast<std::size_t>(q / cols);
         if (slot >= f.cap) slot -= f.cap;
         return f.data[slot * cols + static_cast<std::size_t>(q % cols)];
+    }
+    /// Cells [at, at + n) of a line: in place when they're in one piece.
+    [[nodiscard]] const Cell *row_cells(const Line &ln, std::uint32_t at, std::uint32_t n, std::vector<Cell> &scratch) const {
+        if (n == 0) return nullptr;
+        if (!ln.chunk) return cells_.data() + (ln.off - base_) + at;
+        const Frozen &f = *ln.chunk;
+        const std::size_t cols = static_cast<std::size_t>(f.cols);
+        const std::uint64_t q = ln.skip + static_cast<std::uint64_t>(at);
+        if (q % cols + n <= cols) {
+            std::size_t slot = static_cast<std::size_t>(ln.off) + static_cast<std::size_t>(q / cols);
+            if (slot >= f.cap) slot -= f.cap;
+            return f.data + slot * cols + static_cast<std::size_t>(q % cols);
+        }
+        scratch.resize(n);
+        copy(ln, at, n, scratch.data());
+        return scratch.data();
     }
     void copy(const Line &ln, std::uint32_t at, std::uint32_t n, Cell *dst) const noexcept {
         if (n == 0) return;

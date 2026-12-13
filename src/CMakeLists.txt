@@ -21,6 +21,7 @@ add_library(toe
   term/redact.cpp
   term/graphics.cpp
   term/paint.cpp
+  term/pack.cpp
   input/keymap.cpp
   input/mouse.cpp)
 

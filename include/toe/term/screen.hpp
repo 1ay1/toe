@@ -1060,6 +1060,7 @@ private:
     // scrolled off before the last resize, held width-free: a resize never
     // touches it) and the ring's own scrollback (rows pushed since, at the
     // current width). Absolute rows run across both, then the live grid.
+    friend struct PackAccess;  // (pack.cpp: unpacking writes the log and the grid directly)
     LineLog log_{};
     [[nodiscard]] std::size_t log_rows() const noexcept { return on_alt_ ? 0 : static_cast<std::size_t>(log_.rows()); }
     [[nodiscard]] std::size_t hist_rows() const noexcept { return log_rows() + ring_.scrollback(); }
