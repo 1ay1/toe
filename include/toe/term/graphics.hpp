@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -36,6 +37,12 @@ using PngDecoder = std::function<bool(const std::uint8_t *data, std::size_t len,
 // Install (or clear, with {}) the process-wide PNG decoder.
 void set_png_decoder(PngDecoder d);
 
+// A zlib (RFC 1950) inflater, supplied by the host, for kitty's o=z
+// payloads (compressed RGB/RGBA, as kitty's icat sends them). Contract:
+// inflate `len` bytes at `data` into `out`; false on malformed input.
+using ZlibInflater = std::function<bool(const std::uint8_t *data, std::size_t len, std::vector<std::uint8_t> &out)>;
+void set_zlib_inflater(ZlibInflater z);
+
 // One decoded image: tightly-packed RGBA8, top-left origin.
 struct Image {
     std::uint32_t id{0};
@@ -51,6 +58,9 @@ struct Image {
     std::vector<Frame> frames;
     int current{0};
     std::uint64_t next_advance_ms{0}; // wall-clock deadline for the next frame
+    // Bumped whenever `rgba` (what is shown) changes -- a retransmission, an
+    // animation frame: a host keys its texture on (id, version).
+    std::uint64_t version{0};
 };
 
 // One on-screen placement of an image.
@@ -108,6 +118,16 @@ public:
     [[nodiscard]] std::uint64_t next_animation_deadline() const noexcept;
     [[nodiscard]] bool has_animations() const noexcept { return animating_; }
 
+    // The display the last handle_apc / handle_sixel made, if any: the
+    // screen moves the cursor past it (kitty: right by cols, down rows-1,
+    // unless C=1; sixel: to the line below it).
+    struct Placed {
+        int rows{1}, cols{1};
+        bool move_cursor{true};
+        bool sixel{false};
+    };
+    [[nodiscard]] const std::optional<Placed> &last_placed() const noexcept { return last_placed_; }
+
 private:
     // A transmission in progress across m=1 chunks, keyed by image id.
     struct Pending {
@@ -119,6 +139,8 @@ private:
         bool display{false};    // a=T (display after transmit)
         int cols{0}, rows{0};
         int z{0};
+        int cursor_policy{0};   // C=1: leave the cursor where it is
+        bool zlib{false};       // o=z: the payload is zlib-compressed
     };
 
     void commit(Pending &p, std::int64_t cursor_abs_row, std::int32_t cursor_col, int cell_w,
@@ -130,10 +152,12 @@ private:
     std::unordered_map<std::uint32_t, Pending> pending_{}; // in-flight chunked xfers
     std::uint32_t next_auto_id_{0x80000000u};              // for images with no id
     std::uint64_t revision_{0};
+    std::uint64_t pixels_seq_{0};   // Image::version source
+    std::optional<Placed> last_placed_{};
     bool animating_{false};                                // any multi-frame image?
 
     void handle_frame(std::uint32_t id, int gap_ms, int format, int width, int height,
-                      const std::string &b64, bool &changed);
+                      const std::string &b64, bool zlib, bool &changed);
 };
 
 } // namespace toe::term

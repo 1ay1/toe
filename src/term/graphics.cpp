@@ -63,6 +63,15 @@ PngDecoder &png_decoder() {
 
 void set_png_decoder(PngDecoder d) { png_decoder() = std::move(d); }
 
+namespace {
+ZlibInflater &zlib_inflater() {
+    static ZlibInflater z{};
+    return z;
+}
+} // namespace
+
+void set_zlib_inflater(ZlibInflater z) { zlib_inflater() = std::move(z); }
+
 void Graphics::clear() {
     images_.clear();
     placements_.clear();
@@ -73,6 +82,7 @@ void Graphics::clear() {
 bool Graphics::handle_sixel(std::string_view params, std::string_view data,
                             std::int64_t cursor_abs_row, std::int32_t cursor_col, int cell_w,
                             int cell_h) {
+    last_placed_.reset();
     // P2 (the second DCS parameter) == 1 means "pixels left un-set are
     // transparent"; otherwise they're the background colour. We render un-set
     // pixels as transparent regardless (cleaner over a terminal cell), but
@@ -198,6 +208,7 @@ bool Graphics::handle_sixel(std::string_view params, std::string_view data,
                     static_cast<std::size_t>(w) * 4);
 
     const std::uint32_t iid = img.id;
+    img.version = ++pixels_seq_;
     images_[iid] = std::move(img);
 
     Placement pl;
@@ -207,6 +218,7 @@ bool Graphics::handle_sixel(std::string_view params, std::string_view data,
     pl.cols = cell_w > 0 ? (w + cell_w - 1) / cell_w : 1;
     pl.rows = cell_h > 0 ? (h + cell_h - 1) / cell_h : 1;
     placements_.push_back(pl);
+    last_placed_ = Placed{pl.rows, pl.cols, true, true};
     ++revision_;
     return true;
 }
@@ -235,7 +247,10 @@ bool Graphics::handle_apc(std::string_view data, std::int64_t cursor_abs_row,
     std::uint32_t id = 0, pid = 0;
     int cols = 0, rows = 0, z = 0;
     int sx = 0, sy = 0, sw = 0, sh = 0; // source crop (x=,y=,w=,h=)
+    int cursor_policy = 0;              // C=1: the cursor stays put
+    bool zlib = false;                  // o=z: the payload is zlib-compressed
     bool have_action = false;
+    last_placed_.reset();
     {
         std::size_t i = 0;
         while (i < control.size()) {
@@ -262,6 +277,8 @@ bool Graphics::handle_apc(std::string_view data, std::int64_t cursor_abs_row,
             else if (k == "y") sy = to_int(v);
             else if (k == "w") sw = to_int(v);
             else if (k == "h") sh = to_int(v);
+            else if (k == "C") cursor_policy = to_int(v);
+            else if (k == "o") zlib = !v.empty() && v.front() == 'z';
         }
     }
     (void)have_action;
@@ -298,9 +315,11 @@ bool Graphics::handle_apc(std::string_view data, std::int64_t cursor_abs_row,
         pl.rows = rows > 0 ? rows : (cell_h > 0 ? (stored.height + cell_h - 1) / cell_h : 1);
         pl.src_x = sx; pl.src_y = sy; pl.src_w = sw; pl.src_h = sh;
         std::erase_if(placements_, [&](const Placement &e) {
-            return e.image_id == pl.image_id && e.placement_id == pl.placement_id;
+            // p=0 is "no placement id": every such put is a placement of its own (kitty)
+            return pl.placement_id != 0 && e.image_id == pl.image_id && e.placement_id == pl.placement_id;
         });
         placements_.push_back(pl);
+        last_placed_ = Placed{pl.rows, pl.cols, cursor_policy == 0, false};
         ++revision_;
         respond_ok();
         return true;
@@ -318,13 +337,14 @@ bool Graphics::handle_apc(std::string_view data, std::int64_t cursor_abs_row,
             fp.height = height > 0 ? height : (images_.count(id) ? images_[id].height : 0);
             fp.id = id;
             fp.z = z; // repurposed: frame gap in ms (r= is also accepted below)
+            fp.zlib = zlib;
         }
         fp.b64.append(payload);
         if (fp.b64.size() > (32u << 20)) { pending_.erase(id); return false; }
         if (more == 0) {
             // 'r' (rows) is repurposed as the gap in ms for a frame; default 40.
             const int gap = rows > 0 ? rows : 40;
-            handle_frame(id, gap, fp.format, fp.width, fp.height, fp.b64, changed);
+            handle_frame(id, gap, fp.format, fp.width, fp.height, fp.b64, fp.zlib, changed);
             pending_.erase(id);
             respond_ok();
         }
@@ -338,7 +358,7 @@ bool Graphics::handle_apc(std::string_view data, std::int64_t cursor_abs_row,
     // none is given so chunked transfers can coalesce.
     if (action == 'q') {
         if (out_response && quiet < 2 && client_id != 0) {
-            const bool ok = format == 24 || format == 32 || (format == 100 && png_decoder());
+            const bool ok = (format == 24 || format == 32 || (format == 100 && png_decoder())) && (!zlib || zlib_inflater());
             if (ok && quiet < 1) *out_response = "\x1b_Gi=" + std::to_string(client_id) + ";OK\x1b\\";
             else if (!ok) *out_response = "\x1b_Gi=" + std::to_string(client_id) + ";EINVAL:unsupported format\x1b\\";
         }
@@ -360,6 +380,8 @@ bool Graphics::handle_apc(std::string_view data, std::int64_t cursor_abs_row,
         p.cols = cols;
         p.rows = rows;
         p.z = z;
+        p.cursor_policy = cursor_policy;
+        p.zlib = zlib;
     }
     p.b64.append(payload);
     if (p.b64.size() > (32u << 20)) { // 32MB guard
@@ -378,9 +400,15 @@ bool Graphics::handle_apc(std::string_view data, std::int64_t cursor_abs_row,
 
 // Decode a transmission payload (base64 + format) into tightly-packed RGBA8.
 // Returns false on malformed data. Shared by transmit and animation frames.
-static bool decode_payload(int format, int width, int height, const std::string &b64,
+static bool decode_payload(int format, int width, int height, const std::string &b64, bool zlib,
                            int &out_w, int &out_h, std::vector<std::uint8_t> &rgba) {
     std::vector<std::uint8_t> raw = b64_decode(b64);
+    if (zlib) {   // o=z: inflate first (the host's inflater; none: refused)
+        const ZlibInflater &z = zlib_inflater();
+        std::vector<std::uint8_t> out;
+        if (!z || !z(raw.data(), raw.size(), out)) return false;
+        raw = std::move(out);
+    }
     if (format == 100) { // PNG — only if the host gave us a decoder
         const PngDecoder &dec = png_decoder();
         if (!dec) return false;
@@ -411,12 +439,13 @@ void Graphics::commit(Pending &p, std::int64_t cursor_abs_row, std::int32_t curs
                       int cell_w, int cell_h, bool &changed) {
     Image img;
     img.id = p.id;
-    if (!decode_payload(p.format, p.width, p.height, p.b64, img.width, img.height, img.rgba))
+    if (!decode_payload(p.format, p.width, p.height, p.b64, p.zlib, img.width, img.height, img.rgba))
         return;
     if (img.width <= 0 || img.height <= 0) return;
     // Seed the animation frame list with the base frame.
     img.frames.push_back(Image::Frame{img.rgba, 40});
 
+    img.version = ++pixels_seq_;
     images_[img.id] = std::move(img);
     changed = true;
 
@@ -435,9 +464,11 @@ void Graphics::commit(Pending &p, std::int64_t cursor_abs_row, std::int32_t curs
                              : (cell_h > 0 ? (stored.height + cell_h - 1) / cell_h : 1);
         // Replace an existing placement with the same (image,placement) id.
         std::erase_if(placements_, [&](const Placement &e) {
-            return e.image_id == pl.image_id && e.placement_id == pl.placement_id;
+            // p=0 is "no placement id": every such put is a placement of its own (kitty)
+            return pl.placement_id != 0 && e.image_id == pl.image_id && e.placement_id == pl.placement_id;
         });
         placements_.push_back(pl);
+        last_placed_ = Placed{pl.rows, pl.cols, p.cursor_policy == 0, false};
     }
 }
 
@@ -472,14 +503,14 @@ void Graphics::do_delete(std::string_view control, bool &changed) {
 }
 
 void Graphics::handle_frame(std::uint32_t id, int gap_ms, int format, int width, int height,
-                            const std::string &b64, bool &changed) {
+                            const std::string &b64, bool zlib, bool &changed) {
     auto it = images_.find(id);
     if (it == images_.end()) return; // frame for an unknown image
     Image &img = it->second;
     std::vector<std::uint8_t> rgba;
     int w = 0, h = 0;
     if (!decode_payload(format, width > 0 ? width : img.width, height > 0 ? height : img.height,
-                        b64, w, h, rgba))
+                        b64, zlib, w, h, rgba))
         return;
     // Frames must match the base image dimensions.
     if (w != img.width || h != img.height) return;
@@ -505,6 +536,7 @@ bool Graphics::advance_animations(std::uint64_t now_ms) {
         if (now_ms >= img.next_advance_ms) {
             img.current = (img.current + 1) % static_cast<int>(img.frames.size());
             img.rgba = img.frames[static_cast<std::size_t>(img.current)].rgba;
+            img.version = ++pixels_seq_;
             // Schedule from the deadline we just passed, not from now_ms:
             // basing it on now_ms made every late tick permanently shift the
             // animation, so a slow frame stretched the whole loop. If we're

@@ -957,6 +957,9 @@ private:
     // and widen or narrow the cell if the cluster now asks to be (VS16,
     // VS15). False when `cp` starts a cluster of its own.
     bool join_cluster(char32_t cp);
+    // A picture was just displayed (kitty a=T / a=p, sixel): move the cursor
+    // past it, as the protocol says.
+    void cursor_past_picture();
 
     // Inline images (kitty graphics). Placements are anchored in absolute rows.
     Graphics graphics_{};

@@ -78,6 +78,11 @@ int main() {
         expect(m.screen.graphics().placements().size() == 1,
                "a=p with the same placement id replaces it");
 
+        // No placement id: each put is a placement of its own.
+        feed(m, "\033_Ga=p,i=1\033\\\033_Ga=p,i=1\033\\");
+        expect(m.screen.graphics().placements().size() == 3, "a=p without p= adds a placement each time");
+        feed(m, "\033_Ga=d\033\\\033_Ga=p,i=1,p=7\033\\");
+
         // An unknown image id must be refused rather than placing nothing-ness.
         feed(m, "\033_Ga=p,i=99,p=1\033\\");
         expect(m.screen.graphics().placements().size() == 1,
@@ -102,6 +107,17 @@ int main() {
             // 4x4 px in 8x16 cells rounds up to one cell.
             expect(p.cols >= 1 && p.rows >= 1, "the placement covers at least one cell");
         }
+        // kitty moves the cursor right by the picture's columns, down by rows - 1
+        expect(m.screen.cursor().col.get() == 1 && m.screen.cursor().row.get() == 0, "a=T moves the cursor past the picture");
+        // a 24x40 px picture in 8x16 cells: 3 columns, 3 rows
+        const std::string big(24 * 40 * 3, '\x40');
+        feed(m, "\033[2;3H\033_Ga=T,i=4,f=24,s=24,v=40;" + b64(big) + "\033\\");
+        expect(m.screen.cursor().col.get() == 5 && m.screen.cursor().row.get() == 3, "a 3x3-cell picture: right 3, down 2");
+        feed(m, "\033[1;1H\033_Ga=p,i=4,C=1\033\\");
+        expect(m.screen.cursor().col.get() == 0 && m.screen.cursor().row.get() == 0, "C=1 leaves the cursor");
+        // sixel: to the line below the picture, same column
+        feed(m, "\033[1;4H\033Pq\"1;1;8;20#1;2;100;0;0#1~~~~~~~~-~~~~~~~~-~~~~~~~~-~~~~~~~~\033\\");
+        expect(m.screen.cursor().col.get() == 3 && m.screen.cursor().row.get() == 2, "sixel 24 px tall: the cursor goes to the line below it");
     }
 
     // --- PNG needs a host decoder -----------------------------------------
@@ -126,6 +142,18 @@ int main() {
         feed(m, "\033_Ga=T,i=4,f=100;" + b64("whatever") + "\033\\");
         expect(m.screen.graphics().image(4) != nullptr, "PNG works with a host decoder");
         term::set_png_decoder({}); // leave no global state behind
+
+        // o=z: compressed payloads need the host's inflater, too
+        const std::string px(2 * 2 * 4, '\x33');
+        feed(m, "\033_Ga=t,i=5,f=32,s=2,v=2,o=z;" + b64(px) + "\033\\");
+        expect(m.screen.graphics().image(5) == nullptr, "o=z is refused with no inflater");
+        term::set_zlib_inflater([](const std::uint8_t *d, std::size_t n, std::vector<std::uint8_t> &out) {
+            out.assign(d, d + n);   // a stand-in: the payload is "inflated" as is
+            return true;
+        });
+        feed(m, "\033_Ga=t,i=5,f=32,s=2,v=2,o=z;" + b64(px) + "\033\\");
+        expect(m.screen.graphics().image(5) != nullptr, "o=z goes through the host's inflater");
+        term::set_zlib_inflater({});
     }
 
     // --- sixel -------------------------------------------------------------

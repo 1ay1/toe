@@ -703,6 +703,7 @@ void Screen::apply(const vt::Action &action, Cmds &out) {
                     const std::int64_t abs = viewport_to_abs(cursor_.row.get());
                     if (graphics_.handle_sixel(a.prefix, a.data, abs, cursor_.col.get(), cell_w_,
                                                cell_h_)) {
+                        cursor_past_picture();
                         touch();
                     }
                 } else {
@@ -714,6 +715,7 @@ void Screen::apply(const vt::Action &action, Cmds &out) {
                 std::string response;
                 if (graphics_.handle_apc(a.data, abs, cursor_.col.get(), cell_w_, cell_h_,
                                          &response)) {
+                    cursor_past_picture();
                     touch();
                 }
                 if (!response.empty()) reply(std::move(response));
@@ -848,6 +850,23 @@ void Screen::attach_mark(char32_t cp) {
     if (idx != 0) {
         target.marks = idx & 0x3FFFu;
         stamp(cursor_.row.get());
+    }
+}
+
+void Screen::cursor_past_picture() {
+    const auto &pl = graphics_.last_placed();
+    if (!pl || !pl->move_cursor) return;
+    wrap_pending_ = false;
+    const std::int32_t col = cursor_.col.get();
+    const int rows = std::clamp(pl->rows, 1, 4096);
+    if (pl->sixel) {
+        // to the line below the picture, in the column it started at
+        for (int i = 0; i < rows; ++i) line_feed();
+        cursor_.col = Col{col};
+    } else {
+        // kitty: right by its columns, down by its rows less one (C=1 opts out)
+        for (int i = 0; i + 1 < rows; ++i) line_feed();
+        cursor_.col = Col{std::min(col + std::max(pl->cols, 0), size_.cols - 1)};
     }
 }
 
