@@ -9,7 +9,9 @@
 #ifndef TOE_TERM_CELL_HPP
 #define TOE_TERM_CELL_HPP
 
+#include <bit>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <type_traits>
 
@@ -64,6 +66,11 @@ public:
     }
     // kind first, then the value: the order std::variant had
     constexpr auto operator<=>(const Color &) const = default;
+    // One 4-byte compare, not four byte compares in a chain (a defaulted ==
+    // compiles to the chain: 52 instructions a Cell, every scrolled line).
+    [[nodiscard]] constexpr bool operator==(const Color &o) const noexcept {
+        return std::bit_cast<std::uint32_t>(*this) == std::bit_cast<std::uint32_t>(o);
+    }
 
 private:
     template <class T> static constexpr std::uint8_t kind_of() noexcept {
@@ -139,10 +146,19 @@ struct Pen {
     Color underline_color{DefaultColor{}}; // DefaultColor => draw underline in fg
     Attr attr{Attr::None};
     Underline underline{Underline::None};
+    // The byte that was padding, now a value that is always 0: every byte of
+    // a Pen (and so of a Cell) is defined, so equality is whole words.
+    std::uint8_t spare_{0};
     constexpr auto operator<=>(const Pen &) const = default;
     [[nodiscard]] constexpr bool operator==(const Pen &o) const noexcept {
-        return attr == o.attr && underline == o.underline && same_color(fg, o.fg) && same_color(bg, o.bg) &&
-               same_color(underline_color, o.underline_color);
+        if consteval {
+            return attr == o.attr && underline == o.underline && same_color(fg, o.fg) && same_color(bg, o.bg) &&
+                   same_color(underline_color, o.underline_color) && spare_ == o.spare_;
+        }
+        std::uint64_t a[2], b[2];
+        std::memcpy(a, this, sizeof a);
+        std::memcpy(b, &o, sizeof b);
+        return ((a[0] ^ b[0]) | (a[1] ^ b[1])) == 0;
     }
     /// == Pen{}, without building one: the blank test runs on every trailing
     /// cell a reflow trims.
@@ -175,10 +191,22 @@ struct Cell {
     }
     [[nodiscard]] constexpr bool spacer() const noexcept { return width == 0; }
     constexpr auto operator<=>(const Cell &) const = default;
+    // Three word compares (every byte of a Cell is a value: see Pen::spare_).
+    [[nodiscard]] constexpr bool operator==(const Cell &o) const noexcept {
+        if consteval {
+            return cp == o.cp && pen == o.pen && width == o.width && marks == o.marks && link == o.link;
+        }
+        std::uint64_t a[3], b[3];
+        std::memcpy(a, this, sizeof a);
+        std::memcpy(b, &o, sizeof b);
+        return ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2])) == 0;
+    }
 };
 // The scrollback is an array of these (10k lines x 200 columns = 2M cells):
 // every byte here is 2 MB there. Same size on every platform.
 static_assert(sizeof(Cell) == 24, "toe::term::Cell grew");
+static_assert(sizeof(Pen) == 16 && std::has_unique_object_representations_v<Pen>,
+              "Pen has padding: its == compares raw words");
 static_assert(std::is_trivially_copyable_v<Cell>);
 
 } // namespace toe::term

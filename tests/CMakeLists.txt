@@ -57,6 +57,12 @@ add_executable(region_test region_test.cpp)
 target_link_libraries(region_test PRIVATE toe::toe)
 add_test(NAME region COMMAND region_test)
 
+# The UTF-8 run path (parser + Screen::put_text) is only an optimisation:
+# random streams fed in big chunks must equal the same fed byte by byte.
+add_executable(text_run_test text_run_test.cpp)
+target_link_libraries(text_run_test PRIVATE toe::toe)
+add_test(NAME text_run COMMAND text_run_test)
+
 # Robustness: no byte stream may crash, hang or corrupt the model. Most
 # valuable under -DTOE_SANITIZE=ON, where a bad cell write becomes a failure.
 add_executable(fuzz_test fuzz_test.cpp)

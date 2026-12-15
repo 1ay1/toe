@@ -801,6 +801,66 @@ void Screen::put_ascii_run(std::string_view ascii) {
     }
 }
 
+// Bulk write of decoded non-ASCII text -- a CJK, box-drawing or symbol run.
+// Each codepoint that starts a cluster of its own and fits before the right
+// margin goes straight into its cell (and a wide one's spacer); put() takes
+// the rest: a mark or joiner (it joins the cluster before it), the glyph at
+// the margin (it wraps), insert mode (it shifts the line). Same cells as a
+// put() per codepoint, a third of the work.
+void Screen::put_text(std::span<const char32_t> text) {
+    std::size_t i = 0;
+    const std::size_t n = text.size();
+    while (i < n) {
+        if (wrap_pending_ || insert_mode_) {
+            put(text[i++]);
+            continue;
+        }
+        const std::int32_t r = cursor_.row.get();
+        const std::int32_t right = right_bound();
+        const std::int32_t c0 = cursor_.col.get();
+        Cell *row = ring_.view_row(r);
+        // A run starting on a wide glyph's spacer orphans its lead (read now,
+        // before the run overwrites the spacer).
+        const bool orphan_lead = row[c0].width == 0 && c0 > 0 && row[c0 - 1].width == 2;
+        const Cell tmpl{U' ', pen_, 1, 0, cur_link_};
+        std::int32_t c = c0;
+        bool wide = false;
+        while (i < n) {
+            const char32_t cp = text[i];
+            if (grapheme_clusters_ && cp >= 0x300 && grapheme::may_continue(cp)) break;
+            const int w = char_width(cp);
+            if (w == 0 || c + w > right) break;
+            Cell &cell = row[c];
+            cell = tmpl;
+            cell.cp = cp;
+            if (w == 2) {
+                cell.width = 2;
+                row[c + 1] = tmpl;
+                row[c + 1].width = 0;
+                wide = true;
+            }
+            c += w;
+            ++i;
+        }
+        if (c > c0) {
+            stamp(r);
+            if (orphan_lead) row[c0 - 1] = blank_cell();
+            std::int32_t used = c;
+            // The cell past the run, if a spacer, lost its lead to the run.
+            if (c < size_.cols && row[c].width == 0) {
+                row[c] = blank_cell();
+                used = c + 1;
+            }
+            ring_.note_used(r, used);
+            if (wide) ring_.mark_view_wide(r);
+            last_char_ = text[i - 1];
+            cursor_.col = Col{c};
+            ++generation_;
+        }
+        if (i < n) put(text[i++]);
+    }
+}
+
 namespace {
 // Append one codepoint to `out` as UTF-8.
 void push_utf8(std::string &out, char32_t cp) {

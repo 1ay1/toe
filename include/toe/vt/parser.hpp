@@ -154,6 +154,13 @@ private:
     template <typename Sink>
     const std::uint8_t *csi_fast(const std::uint8_t *p, const std::uint8_t *end, Sink &sink);
 
+    // A run of complete, well-formed multi-byte UTF-8 scalars at [p, end)
+    // (CJK, box drawing, symbols), decoded in one pass and handed over as
+    // codepoints; returns the byte after it, or null when [p] doesn't start
+    // one (the state machine then takes the byte).
+    template <typename Sink>
+    const std::uint8_t *utf8_fast(const std::uint8_t *p, const std::uint8_t *end, Sink &sink);
+
     State state_{State::Ground};
 
     // CSI accumulation

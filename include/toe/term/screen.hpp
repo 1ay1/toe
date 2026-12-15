@@ -458,6 +458,12 @@ public:
         put_ascii_run(ascii);
         pending_ = nullptr;
     }
+    // A run of decoded non-ASCII codepoints: the same as a Print of each.
+    void apply_print_text(std::span<const char32_t> text, Cmds &out) {
+        pending_ = &out;
+        put_text(text);
+        pending_ = nullptr;
+    }
     void apply_control(std::uint8_t c0, Cmds &out) {
         pending_ = &out;
         execute(c0);
@@ -571,6 +577,10 @@ private:
     // path): fills whole spans within the current row's margin in one stamped
     // pass, wrapping via put() only at the boundary.
     void put_ascii_run(std::string_view ascii);           // write glyph at cursor, advance
+    // The same for non-ASCII text: each codepoint that starts a cluster of
+    // its own and fits the row goes straight into its cells; the rest (a
+    // mark, a joiner, a wrap, IRM) take put().
+    void put_text(std::span<const char32_t> text);
     void execute(std::uint8_t c0);   // handle a C0 control
     void csi(const vt::CsiDispatch &d);
     void csi_cold(const vt::CsiDispatch &d);

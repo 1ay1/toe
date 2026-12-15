@@ -441,6 +441,7 @@ Cmds feed_output(Model &m, std::string_view bytes, std::int64_t now_ms) {
         Cmds &out;
         std::int64_t now_ms;
         void print_run(std::string_view s) { m.screen.apply_print_run(s, out); }
+        void print_text(std::span<const char32_t> t) { m.screen.apply_print_text(t, out); }
         void control(std::uint8_t b) { m.screen.apply_control(b, out); }
         void operator()(const vt::Action &a) {
             if (const auto *osc = std::get_if<vt::OscDispatch>(&a)) {

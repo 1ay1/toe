@@ -23,6 +23,13 @@ inline void emit_control(Sink &sink, std::uint8_t b) {
     if constexpr (requires { sink.control(b); }) sink.control(b);
     else sink(Action{Execute{b}});
 }
+// A run of decoded non-ASCII text: one call for a sink that takes it
+// (`print_text(span)`), else a Print per codepoint as the state machine sends.
+template <typename Sink>
+inline void emit_text(Sink &sink, std::span<const char32_t> text) {
+    if constexpr (requires { sink.print_text(text); }) sink.print_text(text);
+    else for (const char32_t cp : text) sink(Action{Print{cp}});
+}
 } // namespace detail
 
 inline void Parser::clear_csi() noexcept {
@@ -463,9 +470,58 @@ void Parser::feed(std::span<const char> bytes, Sink &&sink) {
             if (*p == 0x1B) {
                 if (const std::uint8_t *q = csi_fast(p, end, sink)) { p = q; continue; }
             }
+            // UTF-8 text (CJK, box drawing, symbols): a run of whole scalars
+            // in one pass, not a state-machine step and a Print per byte.
+            if (*p >= 0xC2) {
+                if (const std::uint8_t *q = utf8_fast(p, end, sink)) { p = q; continue; }
+            }
         }
         step(*p++, sink);
     }
+}
+
+// Well-formed UTF-8 only (Unicode Table 3-7), the checks ground_byte makes:
+// anything else -- ASCII, a stray continuation, an overlong or out-of-range
+// lead, a surrogate, a C1 control sent as text, a sequence cut off by the
+// buffer's end -- ends the run, and the state machine takes it from there
+// (with its U+FFFD, or its carry-over to the next buffer).
+template <typename Sink>
+const std::uint8_t *Parser::utf8_fast(const std::uint8_t *p, const std::uint8_t *end, Sink &sink) {
+    char32_t buf[128];
+    std::size_t n = 0;
+    bool any = false;
+    while (p < end) {
+        const std::uint8_t b = *p;
+        if (b < 0xC2 || b > 0xF4) break;
+        const auto left = end - p;
+        char32_t cp;
+        if (b < 0xE0) {
+            if (left < 2 || (p[1] & 0xC0) != 0x80) break;
+            cp = (static_cast<char32_t>(b & 0x1F) << 6) | (p[1] & 0x3Fu);
+            if (cp < 0xA0) break;   // a C1 control: ground_byte drops it
+            p += 2;
+        } else if (b < 0xF0) {
+            if (left < 3 || (p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) break;
+            if ((b == 0xE0 && p[1] < 0xA0) || (b == 0xED && p[1] >= 0xA0)) break;   // overlong, surrogate
+            cp = (static_cast<char32_t>(b & 0x0F) << 12) | (static_cast<char32_t>(p[1] & 0x3F) << 6) | (p[2] & 0x3Fu);
+            p += 3;
+        } else {
+            if (left < 4 || (p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) break;
+            if ((b == 0xF0 && p[1] < 0x90) || (b == 0xF4 && p[1] >= 0x90)) break;   // overlong, > U+10FFFF
+            cp = (static_cast<char32_t>(b & 0x07) << 18) | (static_cast<char32_t>(p[1] & 0x3F) << 12) |
+                 (static_cast<char32_t>(p[2] & 0x3F) << 6) | (p[3] & 0x3Fu);
+            p += 4;
+        }
+        buf[n++] = cp;
+        if (n == std::size(buf)) {
+            detail::emit_text(sink, std::span<const char32_t>{buf, n});
+            n = 0;
+            any = true;
+        }
+    }
+    if (n == 0) return any ? p : nullptr;
+    detail::emit_text(sink, std::span<const char32_t>{buf, n});
+    return p;
 }
 
 } // namespace toe::vt
