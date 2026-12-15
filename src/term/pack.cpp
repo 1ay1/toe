@@ -139,8 +139,8 @@ std::size_t trimmed(std::span<const Cell> cells) noexcept {
 // A cell's look -- pen, width, marks, link: bytes [4, 24) of it, the pen's
 // one padding byte (19) masked out -- as three loads, so finding where a
 // run of same-looking cells ends costs three compares a cell.
-static_assert(offsetof(Cell, pen) == 4 && sizeof(Pen) == 16 && offsetof(Cell, width) == 20 && offsetof(Cell, marks) == 21 &&
-              offsetof(Cell, link) == 22 && sizeof(Cell) == 24);
+// (width and marks share the half-word at byte 20 as bitfields.)
+static_assert(offsetof(Cell, pen) == 4 && sizeof(Pen) == 16 && offsetof(Cell, link) == 22 && sizeof(Cell) == 24);
 struct Look {
     std::uint64_t a, b;
     std::uint32_t c;
@@ -261,14 +261,14 @@ struct PackAccess {
                 case kCell: {
                     Cell c = tmpl;
                     c.cp = static_cast<char32_t>(rd.varint());
-                    c.width = std::min<std::uint8_t>(rd.byte(), 2);
+                    c.width = std::min<std::uint8_t>(rd.byte(), 2) & 3u;
                     const std::uint64_t nm = rd.varint();
                     if (!rd.ok || nm > 64) return false;
                     c.marks = 0;
                     if (nm > 0) {
                         std::u32string seq;
                         for (std::uint64_t k = 0; k < nm; ++k) seq.push_back(static_cast<char32_t>(rd.varint()));
-                        c.marks = s.intern_marks(seq);
+                        c.marks = s.intern_marks(seq) & 0x3FFFu;
                     }
                     wide = wide || c.width == 2;
                     dst[i++] = c;

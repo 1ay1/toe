@@ -165,6 +165,8 @@ void test_cases() {
     roundtrip("\x1b[1;31mred\x1b[0m \x1b[38;2;1;2;3m\x1b[48;5;200mtrue\x1b[4:3;58;5;9mcurly\x1b[0m plain\r\n\x1b[7mrev",
               "pens of every kind", 40, 4);
     roundtrip("e\xcc\x81 a\xcc\x88\xcc\x81 \xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd", "combining marks and emoji", 20, 3);
+    roundtrip("\xf0\x9f\x87\xae\xf0\x9f\x87\xb3 \xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7 \xe2\x9d\xa4\xef\xb8\x8f x",
+              "grapheme clusters: flag, ZWJ family, VS16", 20, 3);
     roundtrip("\x1b]8;;https://a.example\x1b\\link\x1b]8;;\x1b\\ mid \x1b]8;id=x;https://b.example\x1b\\other\x1b]8;;\x1b\\",
               "hyperlinks", 40, 3);
     roundtrip(many + "\x1b[?1049h\x1b[Hvim here\x1b[5;3Hstatus", "a full-screen program over history", 30, 6);
