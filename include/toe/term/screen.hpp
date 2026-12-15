@@ -17,6 +17,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -934,17 +935,28 @@ private:
 
     // Combining marks attached to cells (Cell::marks is a 1-based index here).
     // Interned: identical sequences share a slot, so a screenful of the same
-    // accented letter costs one entry. Capped at 255 distinct live sequences
-    // (the index is a byte); past that, further marks are dropped rather than
+    // accented letter costs one entry. Up to 16383 distinct sequences (the
+    // index is 14 bits); past that, further marks are dropped rather than
     // corrupting the base glyph.
     std::vector<std::u32string> marks_{};
+    std::unordered_map<std::u32string, std::uint16_t> marks_at_{};   // sequence -> index
+    static constexpr std::size_t kMaxMarks = (1u << 14) - 1;
+    static constexpr std::size_t kMaxClusterLen = 32;   // a family, a tagged flag, a conjunct stack
+    // Mode 2027: cells are grapheme clusters (UAX #29), as wide as the
+    // cluster's first character asks (VS16/VS15 aside). Off: every
+    // codepoint with a width takes its own cells, as wcwidth() counts them.
+    bool grapheme_clusters_{true};
 
     // Intern a mark sequence, returning its 1-based index (0 if the table is
     // full).
-    std::uint8_t intern_marks(const std::u32string &seq);
+    std::uint16_t intern_marks(const std::u32string &seq);
     // Append a combining mark to the cell left of the cursor (the last glyph
     // written). No-op at the start of a line with nothing before it.
     void attach_mark(char32_t cp);
+    // Mode 2027: `cp` continues the cluster left of the cursor -- join it,
+    // and widen or narrow the cell if the cluster now asks to be (VS16,
+    // VS15). False when `cp` starts a cluster of its own.
+    bool join_cluster(char32_t cp);
 
     // Inline images (kitty graphics). Placements are anchored in absolute rows.
     Graphics graphics_{};

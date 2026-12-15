@@ -17,6 +17,10 @@ add_executable(widechar_test widechar_test.cpp)
 target_link_libraries(widechar_test PRIVATE toe::toe)
 add_test(NAME widechar COMMAND widechar_test)
 
+add_executable(grapheme_test grapheme_test.cpp)
+target_link_libraries(grapheme_test PRIVATE toe::toe)
+add_test(NAME grapheme COMMAND grapheme_test)
+
 add_executable(utf8_test utf8_test.cpp)
 target_link_libraries(utf8_test PRIVATE toe::toe)
 add_test(NAME utf8 COMMAND utf8_test)

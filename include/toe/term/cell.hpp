@@ -158,11 +158,14 @@ struct Cell {
     Pen pen{};
     // Display width: 1 = normal, 2 = lead cell of a double-width (CJK/emoji)
     // glyph, 0 = the trailing spacer cell it occupies (renderer skips it).
-    std::uint8_t width{1};
-    // Combining marks attached to `cp` (accents, ZWJ emoji sequences), as a
-    // 1-based index into the Screen's mark table; 0 = none. Lives in the
-    // cell's existing padding byte, so Cell stays 24 bytes.
-    std::uint8_t marks{0};
+    // Two bits; the other fourteen of the half-word index the cell's cluster.
+    std::uint16_t width : 2 = 1;
+    // The rest of the cell's grapheme cluster -- combining marks, variation
+    // selectors, a flag's second half, a ZWJ sequence's other emoji, a
+    // conjunct's virama and consonant -- as a 1-based index into the
+    // Screen's mark table; 0 = none. 14 bits (16383 distinct sequences), in
+    // the bytes the cell already had, so Cell stays 24 bytes.
+    std::uint16_t marks : 14 = 0;
     // OSC 8 hyperlink id (0 = none). Indexes into the Screen's link table; kept
     // small so it fits the cell's existing padding — Cell stays 24 bytes.
     std::uint16_t link{0};

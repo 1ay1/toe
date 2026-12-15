@@ -2,6 +2,7 @@
 
 #include "toe/term/screen.hpp"
 #include "toe/term/width.hpp"
+#include "toe/term/grapheme.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -821,12 +822,13 @@ void push_utf8(std::string &out, char32_t cp) {
 }
 } // namespace
 
-std::uint8_t Screen::intern_marks(const std::u32string &seq) {
-    for (std::size_t i = 0; i < marks_.size(); ++i)
-        if (marks_[i] == seq) return static_cast<std::uint8_t>(i + 1);
-    if (marks_.size() >= 255) return 0; // table full; drop rather than corrupt
+std::uint16_t Screen::intern_marks(const std::u32string &seq) {
+    if (const auto it = marks_at_.find(seq); it != marks_at_.end()) return it->second;
+    if (marks_.size() >= kMaxMarks) return 0; // table full; drop rather than corrupt
     marks_.push_back(seq);
-    return static_cast<std::uint8_t>(marks_.size());
+    const auto idx = static_cast<std::uint16_t>(marks_.size());
+    marks_at_.emplace(seq, idx);
+    return idx;
 }
 
 void Screen::attach_mark(char32_t cp) {
@@ -840,13 +842,63 @@ void Screen::attach_mark(char32_t cp) {
     Cell &target = row[col];
 
     std::u32string seq{marks_of(target)};
-    if (seq.size() >= 8) return; // sanity cap: no unbounded growth per cell
+    if (seq.size() >= kMaxClusterLen) return; // sanity cap: no unbounded growth per cell
     seq.push_back(cp);
-    const std::uint8_t idx = intern_marks(seq);
+    const std::uint16_t idx = intern_marks(seq);
     if (idx != 0) {
-        target.marks = idx;
+        target.marks = idx & 0x3FFFu;
         stamp(cursor_.row.get());
     }
+}
+
+bool Screen::join_cluster(char32_t cp) {
+    // The cluster is the last glyph written: the cell left of the cursor, or
+    // under it while a wrap is pending; a wide glyph's spacer is stepped over.
+    std::int32_t col = wrap_pending_ ? cursor_.col.get() : cursor_.col.get() - 1;
+    if (col < 0 || col >= size_.cols) return false;
+    const std::int32_t r = cursor_.row.get();
+    Cell *row = ring_.view_row(r);
+    if (row[col].width == 0 && col > 0) --col;
+    Cell &target = row[col];
+    if (target.width == 0) return false;
+    const std::u32string_view have = marks_of(target);
+    if (!grapheme::continues(target.cp, have, cp)) return false;
+    if (have.size() >= kMaxClusterLen) return true;   // part of the cluster, past what a cell keeps
+    std::u32string seq{have};
+    seq.push_back(cp);
+    const std::uint16_t idx = intern_marks(seq);
+    if (idx == 0) return true;
+    stamp(r);
+    target.marks = idx & 0x3FFFu;
+    const int was = target.width;
+    const int now = grapheme::cluster_width(target.cp, seq);
+    const std::int32_t right = right_bound();
+    if (was == 1 && now == 2 && col + 1 <= right) {
+        // VS16: the emoji's picture is two cells. Its second half becomes the
+        // spacer (dissolving whatever wide pair was there), and the cursor
+        // moves past it -- or waits at the margin to wrap.
+        clean_wide_at(cursor_.row, col + 1);
+        target.width = 2;
+        row[col + 1] = Cell{U' ', target.pen, 0, 0, target.link};
+        ring_.note_used(r, col + 2);
+        ring_.mark_view_wide(r);
+        if (col + 2 > right) {
+            cursor_.col = Col{col};
+            wrap_pending_ = autowrap_;
+        } else {
+            cursor_.col = Col{col + 2};
+            wrap_pending_ = false;
+        }
+    } else if (was == 2 && now == 1) {
+        // VS15: the text glyph, one cell; the spacer is a blank again and
+        // the next character goes right after it.
+        target.width = 1;
+        if (col + 1 < size_.cols) row[col + 1] = Cell{U' ', target.pen, 1, 0, target.link};
+        cursor_.col = Col{col + 1};
+        wrap_pending_ = false;
+    }
+    touch();
+    return true;
 }
 
 void Screen::put(char32_t cp) {
@@ -872,6 +924,12 @@ void Screen::put(char32_t cp) {
 
     cp = map_charset(cp); // VT100 line-drawing charset, if active
     const int w = char_width(cp);
+
+    // Mode 2027: a codepoint that continues the last cluster (a mark, VS16,
+    // a flag's second indicator, the next emoji of a ZWJ family, a skin
+    // tone, a conjunct's consonant) joins its cell instead of taking cells
+    // of its own.
+    if (grapheme_clusters_ && cp >= 0x300 && grapheme::may_continue(cp) && join_cluster(cp)) return;
 
     // Combining / zero-width marks attach to the preceding cell rather than
     // advancing the cursor, so "e" + U+0301 stays one cluster the host can
@@ -931,7 +989,7 @@ void Screen::put(char32_t cp) {
         if (w == 2) clean_wide_at(cursor_.row, c0 + 1);
     }
     at(cursor_.row, cursor_.col) =
-        Cell{cp, pen_, static_cast<std::uint8_t>(w), 0, cur_link_};
+        Cell{cp, pen_, static_cast<std::uint16_t>(w & 3), 0, cur_link_};
     last_char_ = cp; // remember for REP (CSI Ps b)
     if (w == 2) {
         // The second half is a spacer the renderer skips. The base cell was just
@@ -1713,7 +1771,7 @@ void Screen::set_private_mode(int mode, bool set) {
             sync_output_ = false; // unfreeze -> generation() jumps, host draws once
         }
         break;
-    case 2027: break;                          // grapheme clustering: always on
+    case 2027: grapheme_clusters_ = set; break;   // grapheme clustering (on by default)
     case 2031: color_scheme_report_ = set; break; // light/dark change notifications
     case 2048: in_band_resize_ = set; break;   // in-band resize reports
     case 2029: // passive mouse tracking (Contour's vt-extensions): the app gets
@@ -1805,7 +1863,7 @@ void Screen::report_mode(int mode, bool priv) {
         case 1046: pv = b(!titeinhibit_); break;
         case 2004: pv = b(bracketed_paste_); break;
         case 2026: pv = b(sync_output_); break;
-        case 2027: pv = kPermSet; break;                   // grapheme clustering
+        case 2027: pv = b(grapheme_clusters_); break;      // grapheme clustering
         case 2031: pv = b(color_scheme_report_); break;
         case 2048: pv = b(in_band_resize_); break;
         case 2029: pv = passive_mouse_capable_ ? b(passive_mouse_) : kUnknown; break;  // (Contour's spec)
@@ -2894,24 +2952,55 @@ void Screen::dcs(std::string_view prefix, std::string_view data) {
                                                               : semi - start);
         if (!tok.empty()) {
             const std::string name = from_hex(tok);
-            // Known caps we can honestly answer.
+            // Known caps we can honestly answer. A boolean is answered
+            // with its name alone (xterm's form); a string with =value.
             std::string value;
-            bool known = true;
+            bool known = true, boolean = false;
             if (name == "Co" || name == "colors") {
                 value = "256"; // number of colours
             } else if (name == "TN" || name == "name") {
                 value = "xterm-256color";
             } else if (name == "RGB") {
                 value = "8/8/8"; // direct-colour depth
+            } else if (name == "Tc" || name == "Su" || name == "XT" || name == "AX" || name == "bce") {
+                boolean = true;   // truecolor, styled underlines (kitty), xterm title/OSC, default colours, BCE
+            } else if (name == "Smulx") {
+                value = "\x1b[4:%p1%dm";   // curly / dotted / dashed / double underline
+            } else if (name == "Setulc") {
+                value = "\x1b[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%dm";   // underline colour
+            } else if (name == "Ss") {
+                value = "\x1b[%p1%d q";   // DECSCUSR
+            } else if (name == "Se") {
+                value = "\x1b[2 q";
+            } else if (name == "Ms") {
+                value = "\x1b]52;%p1%s;%p2%s\x07";   // OSC 52 clipboard
+            } else if (name == "sitm") {
+                value = "\x1b[3m";
+            } else if (name == "ritm") {
+                value = "\x1b[23m";
+            } else if (name == "smxx") {
+                value = "\x1b[9m";
+            } else if (name == "rmxx") {
+                value = "\x1b[29m";
+            } else if (name == "BE") {
+                value = "\x1b[?2004h";
+            } else if (name == "BD") {
+                value = "\x1b[?2004l";
+            } else if (name == "PS") {
+                value = "\x1b[200~";
+            } else if (name == "PE") {
+                value = "\x1b[201~";
             } else {
                 known = false;
             }
             if (known) {
-                // DCS 1 + r <name-hex> = <value-hex> ST
+                // DCS 1 + r <name-hex> [= <value-hex>] ST
                 std::string r = "\x1bP1+r";
                 r += to_hex(name);
-                r += '=';
-                r += to_hex(value);
+                if (!boolean) {
+                    r += '=';
+                    r += to_hex(value);
+                }
                 r += "\x1b\\";
                 reply(r);
             } else {
@@ -3036,6 +3125,8 @@ void Screen::esc(const vt::EscDispatch &d) {
             // The side tables are only reachable from cells, and every cell is
             // now blank, so drop them instead of leaking across a reset.
             marks_.clear();
+            marks_at_.clear();
+            grapheme_clusters_ = true;
             links_.clear();
             cur_link_ = 0;
             cur_link_key_.clear();

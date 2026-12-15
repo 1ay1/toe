@@ -127,6 +127,14 @@ int main() {
         expect(r.find('=') == std::string::npos,
                "an invalid XTGETTCAP reply carries no value");
     }
+    // Styled underlines, probed the way neovim and tmux do: Smulx (536D756C78)
+    // with the SGR 4:n form, Setulc (536574756C63), and the booleans Tc / Su
+    // answered by name alone.
+    expect(ask("\033P+q536d756c78\033\\") == "\033P1+r536D756C78=1B5B343A25703125646D\033\\",
+           "XTGETTCAP Smulx is SGR 4:n");
+    expect(ask("\033P+q536574756c63\033\\").starts_with("\033P1+r536574756C63=1B5B35383A32"), "XTGETTCAP Setulc is SGR 58:2");
+    expect(ask("\033P+q5463\033\\") == "\033P1+r5463\033\\", "XTGETTCAP Tc: a boolean, named alone");
+    expect(ask("\033P+q5375\033\\") == "\033P1+r5375\033\\", "XTGETTCAP Su: styled underlines");
 
     // --- queries must not leave anything on screen -------------------------
     {

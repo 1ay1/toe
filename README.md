@@ -116,10 +116,12 @@ integration, OSC 10/11/12 + 4/104 dynamic colours, DEC line attributes
 (double-width/height, DECALN), tab stops, insert/delete/erase/repeat, and the
 full device-query set (DA/DSR/XTVERSION/XTGETTCAP/DECRQSS/DECRQM).
 
-Wide glyphs (CJK, emoji) occupy a lead cell plus a zero-width spacer, and
-combining marks attach to the preceding cell without advancing the cursor.
-There is no full grapheme-cluster segmentation — width is per codepoint, as in
-alacritty and kitty.
+Wide glyphs (CJK, emoji) occupy a lead cell plus a zero-width spacer. A cell
+holds a whole grapheme cluster (UAX #29, conformance-tested against
+GraphemeBreakTest.txt): accents, flags, ZWJ families, skin tones, keycaps and
+Indic conjuncts are one character on the grid, as wide as their first
+codepoint, with VS16 widening and VS15 narrowing (mode 2027, on by default and
+reported honestly; `CSI ? 2027 l` falls back to per-codepoint widths).
 
 Also present, because they're model state rather than drawing: Unicode-aware
 selection (word/line/block, soft-wrap aware), scrollback search with match

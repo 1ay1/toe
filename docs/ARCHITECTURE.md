@@ -168,8 +168,11 @@ Width is 0 (combining/zero-width/control), 2 (East-Asian wide/fullwidth and
 emoji presentation), or 1 (everything else, including EAW-Ambiguous, rendered
 narrow as alacritty and kitty do). A wide glyph occupies a lead cell plus a
 zero-width spacer; the screen keeps that pair consistent when anything
-overwrites either half. Combining marks attach to the preceding cell
-best-effort — there is no full grapheme-cluster segmentation.
+overwrites either half. With mode 2027 (the default) a codepoint that
+continues the last cluster (`term/grapheme.hpp`, UAX #29 from the generated
+`grapheme_table.hpp`) joins its cell instead of taking cells of its own; the
+cluster is as wide as its first codepoint, VS16/VS15 widening or narrowing
+it. A cell's cluster lives in the screen's interned mark table (14-bit index).
 
 ### Shell integration (`term/command_log.hpp`, `term/sbquery.hpp`)
 
