@@ -20,6 +20,13 @@ add_library(toe
   term/sbquery.cpp
   term/redact.cpp
   term/graphics.cpp
+  term/graphics_media.cpp
+  term/graphics_delete.cpp
+  term/graphics_anim.cpp
+  term/graphics_layout.cpp
+  term/sixel.cpp
+  term/iterm_images.cpp
+  term/pictures.cpp
   term/paint.cpp
   term/pack.cpp
   input/keymap.cpp

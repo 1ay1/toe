@@ -784,7 +784,7 @@ int main() {
         expect(s.graphics().placements().size() == 1, "kitty a=T creates a placement");
         if (!s.graphics().placements().empty()) {
             const auto &pl = s.graphics().placements()[0];
-            const auto *img = s.graphics().image(pl.image_id);
+            const auto *img = s.graphics().image_by_key(pl.image);
             expect(img && img->width == 2 && img->height == 2, "image decoded to 2x2");
             expect(img && img->rgba.size() == 16 && img->rgba[0] == 255 && img->rgba[1] == 0,
                    "image RGBA pixels intact (first = red)");
@@ -811,7 +811,7 @@ int main() {
         feed(s, six);
         expect(s.graphics().placements().size() == 1, "sixel DCS creates a placement");
         if (!s.graphics().placements().empty()) {
-            const auto *img = s.graphics().image(s.graphics().placements()[0].image_id);
+            const auto *img = s.graphics().image_by_key(s.graphics().placements()[0].image);
             expect(img && img->width == 4 && img->height == 12, "sixel decodes to 4x12");
             expect(img && img->rgba[0] == 255 && img->rgba[1] == 0 && img->rgba[2] == 0,
                    "sixel colour definition decoded to red");
@@ -843,10 +843,11 @@ int main() {
             feed(s, seq);
         };
         apc("i=5,a=T,f=32,s=2,v=2", b64(px(255, 0, 0)));      // base red, displayed
-        apc("i=5,a=f,f=32,s=2,v=2,r=50", b64(px(0, 255, 0)));  // frame green
+        apc("i=5,a=f,f=32,s=2,v=2,z=50", b64(px(0, 255, 0)));  // frame green, 50 ms
+        apc("i=5,a=a,r=1,z=50,s=3", "");                      // root's gap, and run
         const auto *img = s.graphics().image(5);
         expect(img && img->frames.size() == 2, "a=f appends an animation frame");
-        s.tick_animations(0);   // start the clock
+        s.tick_animations(1);   // start the clock
         s.tick_animations(60);  // gap 50ms elapsed -> advance
         const auto *img2 = s.graphics().image(5);
         expect(img2 && img2->current == 1 && img2->rgba[1] == 255,

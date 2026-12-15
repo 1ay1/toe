@@ -285,6 +285,10 @@ void handle_osc(Model &m, std::string_view d, Cmds &out, std::int64_t now_ms, bo
         }
     } else if (handle_color_osc(m, d, out, bel)) {
         // OSC 4/5/10..19/104/105/110..119 (xterm colour control)
+    } else if (d.starts_with("1337;File=") || d.starts_with("1337;MultipartFile=") || d.starts_with("1337;FilePart=") ||
+               d == "1337;FileEnd") {
+        // iTerm2 inline images (also WezTerm's, mintty's, Konsole's)
+        (void)m.screen.inline_image(d.substr(5));
     } else if (d.starts_with("7;")) {
         // OSC 7: report the child's working directory (a file:// URI). The host
         // reads m.working_dir to spawn new tabs/splits in the same place; the

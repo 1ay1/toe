@@ -960,9 +960,18 @@ private:
     // A picture was just displayed (kitty a=T / a=p, sixel): move the cursor
     // past it, as the protocol says.
     void cursor_past_picture();
+    [[nodiscard]] GfxContext gfx_context() const noexcept;
+    // Text scrolled `amount` rows (< 0 up) in [top, bottom]: the pictures follow.
+    void scroll_pictures(std::int32_t amount, std::int32_t top, std::int32_t bottom);
+    // After a reflow, given the history's size before it.
+    void reflow_pictures(std::int64_t hist0);
+    void xtsmgraphics(std::span<const int> p);
 
-    // Inline images (kitty graphics). Placements are anchored in absolute rows.
+    // Inline pictures, one set per screen (swapped with the buffers).
+    // Placements live in rows relative to the first live row.
     Graphics graphics_{};
+    Graphics alt_graphics_{};
+    bool decsdm_{false};        // mode 80: sixel display mode (no scrolling, at the origin)
     int cell_w_{0}, cell_h_{0}; // host-provided, for sizing image placements
 
     // Tab stops: one flag per column (default every 8th).
@@ -1005,9 +1014,18 @@ public:
     // Whether the app asked for focus reports (DEC 1004).
     [[nodiscard]] bool focus_reporting() const noexcept { return focus_events_; }
 
-    // Inline images (kitty graphics protocol). The renderer reads placements
-    // and image pixels to draw them over the grid.
+    // Inline pictures (kitty graphics, sixel, iTerm2). The renderer asks
+    // picture_draws() where each lands and reads the pixels from graphics().
     [[nodiscard]] const Graphics &graphics() const noexcept { return graphics_; }
+    // Every picture in view this frame -- placements and Unicode
+    // placeholder cells -- in draw order (z, then image id).
+    [[nodiscard]] std::vector<PictureDraw> picture_draws() const;
+    // The colours palette-indexed (f=8/16) pictures are painted in (see
+    // Graphics::set_colors). True if any repainted.
+    bool set_picture_colors(const std::array<Rgb, 256> &colors);
+    // OSC 1337 ; <this>: an iTerm2 inline image (File=, MultipartFile=,
+    // FilePart=, FileEnd). True if a picture was placed.
+    bool inline_image(std::string_view osc);
     // Cell metrics the graphics layer needs to size placements; set by the host.
     void set_cell_size(int w, int h) noexcept { cell_w_ = w; cell_h_ = h; }
     // Advance image animations to now_ms; bumps damage on a frame change.

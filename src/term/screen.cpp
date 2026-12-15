@@ -196,7 +196,9 @@ void Screen::resize(Extent size, std::int64_t keep_from) {
     const bool do_reflow = !on_alt_ && size_.cols > 0 && size_.rows > 0;
 
     if (do_reflow) {
+        const auto hist0 = static_cast<std::int64_t>(log_.rows()) + static_cast<std::int64_t>(ring_.scrollback());
         reflow(old_size, size, keep_from);
+        reflow_pictures(hist0);
     } else {
         // Alt screen: crop/pad in place, anchoring the top-of-viewport to the
         // same absolute row so scroll position doesn't drift.
@@ -700,9 +702,7 @@ void Screen::apply(const vt::Action &action, Cmds &out) {
                      (a.prefix[a.prefix.size() - 2] >= '0' && a.prefix[a.prefix.size() - 2] <= '9') ||
                      a.prefix[a.prefix.size() - 2] == ';');
                 if (is_sixel) {
-                    const std::int64_t abs = viewport_to_abs(cursor_.row.get());
-                    if (graphics_.handle_sixel(a.prefix, a.data, abs, cursor_.col.get(), cell_w_,
-                                               cell_h_)) {
+                    if (graphics_.handle_sixel(a.prefix, a.data, gfx_context(), decsdm_)) {
                         cursor_past_picture();
                         touch();
                     }
@@ -710,11 +710,9 @@ void Screen::apply(const vt::Action &action, Cmds &out) {
                     dcs(a.prefix, a.data);
                 }
             } else if constexpr (std::is_same_v<T, vt::ApcDispatch>) {
-                // Kitty graphics: anchor a display at the cursor's absolute row.
-                const std::int64_t abs = viewport_to_abs(cursor_.row.get());
+                // Kitty graphics: anchored at the cursor's cell.
                 std::string response;
-                if (graphics_.handle_apc(a.data, abs, cursor_.col.get(), cell_w_, cell_h_,
-                                         &response)) {
+                if (graphics_.handle_apc(a.data, gfx_context(), &response)) {
                     cursor_past_picture();
                     touch();
                 }
@@ -859,15 +857,71 @@ void Screen::cursor_past_picture() {
     wrap_pending_ = false;
     const std::int32_t col = cursor_.col.get();
     const int rows = std::clamp(pl->rows, 1, 4096);
-    if (pl->sixel) {
+    if (pl->sixel && !inert_modes_.contains(8452)) {
         // to the line below the picture, in the column it started at
         for (int i = 0; i < rows; ++i) line_feed();
         cursor_.col = Col{col};
     } else {
-        // kitty: right by its columns, down by its rows less one (C=1 opts out)
+        // kitty (and iTerm2, and a sixel under mode 8452): right by its
+        // columns, down by its rows less one (C=1 opts out); past the right
+        // edge, the start of the next line
         for (int i = 0; i + 1 < rows; ++i) line_feed();
-        cursor_.col = Col{std::min(col + std::max(pl->cols, 0), size_.cols - 1)};
+        const std::int32_t to = col + std::max(pl->cols, 0);
+        if (to >= size_.cols && !pl->sixel) {
+            cursor_.col = Col{0};
+            line_feed();
+        } else {
+            cursor_.col = Col{std::min(to, size_.cols - 1)};
+        }
     }
+}
+
+GfxContext Screen::gfx_context() const noexcept {
+    GfxContext c;
+    c.cursor_row = cursor_.row.get();
+    c.cursor_col = cursor_.col.get();
+    c.rows = size_.rows;
+    c.cols = size_.cols;
+    c.cell_w = std::max(cell_w_, 1);
+    c.cell_h = std::max(cell_h_, 1);
+    return c;
+}
+
+bool Screen::inline_image(std::string_view osc) {
+    // OSC 1337 ; File=... | MultipartFile=... | FilePart=... | FileEnd
+    bool placed = false;
+    if (osc.starts_with("File=")) {
+        placed = graphics_.handle_iterm_file(osc.substr(5), gfx_context());
+    } else {
+        const auto eq = osc.find('=');
+        const std::string_view k = osc.substr(0, eq), v = eq == std::string_view::npos ? std::string_view{} : osc.substr(eq + 1);
+        placed = graphics_.handle_iterm_part(k, v, gfx_context());
+    }
+    if (placed) {
+        cursor_past_picture();
+        touch();
+    }
+    return placed;
+}
+
+void Screen::scroll_pictures(std::int32_t amount, std::int32_t top, std::int32_t bottom) {
+    if (graphics_.empty()) return;
+    const bool margins = top != 0 || bottom != size_.rows - 1;
+    const auto limit = on_alt_ ? 0 : -static_cast<std::int32_t>(std::min<std::size_t>(max_history_, 1u << 30));
+    graphics_.scroll(amount, top, bottom, margins, limit, cell_w_, cell_h_);
+}
+
+// After a reflow: each picture goes where its line went.
+void Screen::reflow_pictures(std::int64_t hist0) {
+    if (graphics_.empty()) return;
+    const auto hist1 = static_cast<std::int64_t>(log_.rows()) + static_cast<std::int64_t>(ring_.scrollback());
+    graphics_.remap_rows([&](std::int32_t row) -> std::optional<std::int32_t> {
+        const std::int64_t old_abs = hist0 + row;
+        if (old_abs < 0) return std::nullopt;
+        const std::int64_t n = remap_abs_after_resize(old_abs);
+        if (n < 0) return std::nullopt;
+        return static_cast<std::int32_t>(n - hist1);
+    });
 }
 
 bool Screen::join_cluster(char32_t cp) {
@@ -1369,6 +1423,7 @@ void Screen::scroll_up(std::int32_t n) {
         return;
     }
 
+    scroll_pictures(-n, scroll_top_, scroll_bottom_);   // pictures ride with the text
     const bool full_screen = (scroll_top_ == 0 && scroll_bottom_ == size_.rows - 1);
     // Every major terminal saves the lines scrolled off a region whose TOP
     // margin is the first row, as it does for a full-screen scroll: xterm
@@ -1479,6 +1534,7 @@ void Screen::scroll_down(std::int32_t n) {
 
     // Rotate the region the other way: bottom n rows wrap to the top, top n
     // rows are blanked.
+    scroll_pictures(n, scroll_top_, scroll_bottom_);
     ring_.rotate_view_down(scroll_top_, scroll_bottom_, n);
     for (std::int32_t r = scroll_top_; r < scroll_top_ + n; ++r)
         ring_.blank_view_row(r, blank_cell());
@@ -1808,13 +1864,21 @@ void Screen::set_private_mode(int mode, bool set) {
             mouse_sgr_ = false;
         }
         break;
+    // DECSDM: sixels at the top-left corner, no scrolling, the cursor stays
+    case 80: decsdm_ = set; break;
+    // private sixel colour registers (xterm: on by default)
+    case 1070:
+        graphics_.set_sixel_private_colors(set);
+        alt_graphics_.set_sixel_private_colors(set);
+        break;
     // Modes xterm lets an app set and read back that have no effect on the
     // screen model (printer, NRCS, keyboard-mapping and font controls):
-    // stored so DECRQM reports them truthfully.
+    // stored so DECRQM reports them truthfully. (8452, a sixel leaving the
+    // cursor at its right, is read by cursor_past_picture.)
     case 18: case 19: case 35: case 42: case 44: case 46: case 1001: case 1010:
     case 1011: case 1014: case 1034: case 1035: case 1037: case 1039: case 1040:
     case 1041: case 1042: case 1043: case 1044: case 1050: case 1051: case 1052:
-    case 1053: case 1060: case 1061: case 1070: case 2001: case 2002: case 2003:
+    case 1053: case 1060: case 1061: case 2001: case 2002: case 2003:
     case 2005: case 2006: case 8452:
         if (set) inert_modes_.insert(mode); else inert_modes_.erase(mode);
         break;
@@ -1857,10 +1921,12 @@ void Screen::report_mode(int mode, bool priv) {
         case 18: case 19: case 35: case 42: case 44: case 46: case 1001: case 1010:
         case 1011: case 1014: case 1034: case 1035: case 1037: case 1039: case 1040:
         case 1041: case 1042: case 1043: case 1044: case 1050: case 1051: case 1052:
-        case 1053: case 1060: case 1061: case 1070: case 2001: case 2002: case 2003:
+        case 1053: case 1060: case 1061: case 2001: case 2002: case 2003:
         case 2005: case 2006: case 8452:
             pv = b(inert_modes_.contains(mode));
             break;
+        case 80:   pv = b(decsdm_); break;
+        case 1070: pv = b(graphics_.sixel_private_colors()); break;
         case 25:   pv = b(cursor_shown_); break;            // DECTCEM
         case 40:   pv = b(allow_deccolm_); break;
         case 41:   pv = b(curses_more_); break;
@@ -1937,6 +2003,9 @@ void Screen::xtsave(int mode) {
     case 66: v = app_keypad_; break;
     case 67: v = decbkm_; break;
     case 69: v = lr_margins_; break;
+    case 80: v = decsdm_; break;
+    case 1070: v = graphics_.sixel_private_colors(); break;
+    case 8452: v = inert_modes_.contains(8452); break;
     case 1000: v = mouse_mode_ == MouseMode::normal; break;
     case 1002: v = mouse_mode_ == MouseMode::button; break;
     case 1003: v = mouse_mode_ == MouseMode::any; break;
@@ -2342,6 +2411,7 @@ void Screen::enter_alt_screen() {
     // 1049 clears explicitly), the cursor does NOT move, and the margins are
     // shared between the buffers.
     std::swap(ring_, alt_ring_);
+    std::swap(graphics_, alt_graphics_);   // each screen has its own pictures
     if (ring_.rows() != size_.rows || ring_.cols() != size_.cols || !alt_used_)
         ring_.reset(size_.rows, size_.cols, /*scroll=*/0, blank_cell());
     alt_used_ = true;
@@ -2359,14 +2429,17 @@ void Screen::leave_alt_screen() {
     // exactly as they were on enter(). Stash the (now-inactive) alt buffer back
     // in alt_ring_ so its allocation is reused next time.
     std::swap(ring_, alt_ring_);
+    std::swap(graphics_, alt_graphics_);
     // If the window was resized while on the alt screen, the restored primary
     // ring is at the OLD dims; reflow/reconcile it to the current size.
     if (ring_.rows() != size_.rows || ring_.cols() != size_.cols) {
         const Extent cur = size_;
         const Extent old{ring_.cols(), ring_.rows()};
         size_ = old;              // reflow() reads size_ as the OLD size
+        const auto hist0 = static_cast<std::int64_t>(log_.rows()) + static_cast<std::int64_t>(ring_.scrollback());
         reflow(old, cur);
         size_ = cur;
+        reflow_pictures(hist0);
     }
     on_alt_ = false;
     clamp_cursor();
@@ -2497,6 +2570,7 @@ void Screen::erase_in_line(int mode, bool selective) {
 void Screen::erase_in_display(int mode, bool selective) {
     const Attr g = erase_guard(selective);
     const bool fast = g == Attr::None || !any_protected_;
+    const int asked = mode;
     // xterm: ED 0 from home, or ED 1 from the last cell, is ED 2.
     if (mode == 0 && cursor_.row.get() == 0 && cursor_.col.get() == 0) mode = 2;
     if (mode == 1 && cursor_.row.get() == size_.rows - 1 && cursor_.col.get() == size_.cols - 1) mode = 2;
@@ -2522,11 +2596,13 @@ void Screen::erase_in_display(int mode, bool selective) {
                 ring_.blank_view_row(r, b);
                 ring_.set_view_wrapped(r, false);
             }
-            graphics_.clear(); // clearing the screen removes inline images too
             stamp_all();
         } else {
             for (std::int32_t r = 0; r < size_.rows; ++r) erase_span(r, 0, size_.cols, g);
         }
+        // ED 2 (as sent: `clear`), not an ED 0 from home, removes the
+        // screen's pictures too
+        if (asked == 2 && !selective) graphics_.clear_screen(cell_w_, cell_h_);
         break;
     case 3: // xterm "erase saved lines": the scrollback only; the screen stays
         // (`clear` sends ED 2 then ED 3). On the alternate screen the saved
@@ -2535,6 +2611,7 @@ void Screen::erase_in_display(int mode, bool selective) {
         if (!on_alt_) ring_.reset_scrollback();
         log_.clear();
         scroll_offset_ = 0;
+        if (!on_alt_) graphics_.clear_history(cell_w_, cell_h_);
         stamp_all();
         break;
     default: return;
@@ -2586,8 +2663,9 @@ void Screen::csi(const vt::CsiDispatch &d) {
     case '@': insert_chars(param_or(p, 0, 1)); break;      // ICH
     case 'P': delete_chars(param_or(p, 0, 1)); break;      // DCH
     case 'X': erase_chars(param_or(p, 0, 1)); break;       // ECH
-    case 'S': // SU, or XTSMGRAPHICS (CSI ? Pi;Pa;Pv S) which toe doesn't do
+    case 'S': // SU, or XTSMGRAPHICS (CSI ? Pi;Pa;Pv S)
         if (!d.private_marker && d.intermediates.empty()) scroll_up(param_or(p, 0, 1));
+        else if (d.marker == '?' && d.intermediates.empty()) xtsmgraphics(p);
         break;
     case 'I': cursor_tab(param_or(p, 0, 1)); break;        // CHT
     case 'Z': cursor_back_tab(param_or(p, 0, 1)); break;   // CBT
@@ -3194,7 +3272,11 @@ void Screen::esc(const vt::EscDispatch &d) {
             cursor_style_ = {};        // reset cursor shape
             if (!color_edits_.empty()) reset_entire_palette();
             std::fill(line_attr_.begin(), line_attr_.end(), LineAttr::normal);
-            graphics_.clear();
+            if (!graphics_.empty() || graphics_.has_images()) graphics_.clear();
+            if (!alt_graphics_.empty() || alt_graphics_.has_images()) alt_graphics_.clear();
+            decsdm_ = false;
+            graphics_.set_sixel_private_colors(true);
+            alt_graphics_.set_sixel_private_colors(true);
             stamp_all();
             touch();
             return;

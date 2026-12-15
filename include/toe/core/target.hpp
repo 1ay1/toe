@@ -37,6 +37,12 @@
 #else
 #define TOE_OS_LINUX 0
 #endif
+// POSIX files and shared memory: kitty graphics' t=f / t=t / t=s media.
+#if defined(__unix__) || defined(__APPLE__)
+#define TOE_OS_POSIX 1
+#else
+#define TOE_OS_POSIX 0
+#endif
 
 #if !defined(__GNUC__) && !defined(__clang__) && TOE_ISA_SSE2
 #include <xmmintrin.h>
