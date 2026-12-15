@@ -24,6 +24,15 @@
 // that way (wide-glyph padding mid-line, or one joining two arenas) is
 // copied into the log's own arena.
 //
+// PACKED lines: a Cell is 24 bytes, but almost every history line is plain
+// text (one byte a glyph, no marks, no wide glyph) in a few styles. Such a
+// line is held as a byte a cell (bytes_) plus style runs (runs_: a count, a
+// palette index for the pen, the link) -- ~1 byte a cell, not 24, so a 10k-
+// line scrollback is a megabyte, not fifteen. Any other line stays raw
+// cells (cells_). Reads synthesise the same Cell by value, so nothing above
+// can tell the two apart; an open line extended at the arenas' end appends
+// in place (O(appended)), whichever way it is held.
+//
 // Exactness: every row reads back as re-wrapping its line would paint it
 // (take cells, Cell{} padding, soft flag on all rows but a closed line's
 // last). tests/reflow_oracle_test.cpp pins Screen bit for bit against the
@@ -37,6 +46,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -100,9 +110,8 @@ public:
     /// false promises it holds none, so rows are plain ceil(len / W).
     std::uint64_t push_owned(const Cell *c, std::uint32_t n, bool open, bool wide = true) {
         Line ln;
-        ln.off = put_owned(c, n);
-        ln.len = n;
         ln.wide = wide;
+        put_owned(ln, c, n);
         return push_line(std::move(ln), open);
     }
     /// Append a new line referencing frozen rows in place: `len` cells laid
@@ -116,23 +125,38 @@ public:
         return push_line(std::move(ln), open);
     }
     /// Append cells to the open last line (it moves into the log's own
-    /// arena if it was in place or not last there).
+    /// arena if it was in place or not last there). A packed line at the end
+    /// of its arenas grows in place, O(n): history spilled a batch at a time
+    /// extends the same line over and over, and must not re-copy it each time.
     void extend_open(const Cell *c, std::uint32_t n, bool still_open) {
         Line &ln = lines_.back();
-        own(ln);
-        if (ln.off + ln.len != base_ + cells_.size()) {   // not at the end: move it there
-            const std::uint64_t at = base_ + cells_.size();
-            cells_.insert(cells_.end(), cells_.begin() + static_cast<std::ptrdiff_t>(ln.off - base_),
-                          cells_.begin() + static_cast<std::ptrdiff_t>(ln.off - base_ + ln.len));
-            dead_ += ln.len;
-            ln.off = at;
+        if (ln.packed ? !append_packed(ln, c, n) : (ln.chunk || ln.len == 0)) {
+            // re-encode the whole line: it may pack now, or no longer
+            std::vector<Cell> tmp(static_cast<std::size_t>(ln.len) + n);
+            copy(ln, 0, ln.len, tmp.data());
+            std::copy(c, c + n, tmp.data() + ln.len);
+            release(ln);
+            ln.wide = true;
+            put_owned(ln, tmp.data(), static_cast<std::uint32_t>(tmp.size()));
+        } else if (!ln.packed) {
+            extend_raw(ln, c, n);
         }
-        cells_.insert(cells_.end(), c, c + n);
-        ln.len += n;
-        ln.wide = true;
         open_ = still_open;
         dirty();
     }
+
+    /// Approximate heap bytes of the log's own storage: what its arenas and
+    /// line tables hold (holes not yet compacted included). Sizes, not
+    /// capacities: a vector's spare room is an accident of its growth
+    /// history and would swamp the comparison this is for.
+    [[nodiscard]] std::size_t bytes_used() const noexcept {
+        return cells_.size() * sizeof(Cell) + runs_.size() * sizeof(Run) + bytes_.size() +
+               pens_.size() * (2 * sizeof(Pen) + 4 * sizeof(void *)) +   // the table and its index's nodes
+               lines_.size() * sizeof(Line) + start_.size() * sizeof(std::uint64_t);
+    }
+    /// Testing: false stores every owned line raw (the reference a
+    /// differential test compares the packed encoding against).
+    void set_packing(bool on) noexcept { packing_ = on; }
 
     [[nodiscard]] bool open() const noexcept { return open_ && front_ < lines_.size(); }
     /// The open last line's cells, removed from the log (a resize rejoins it
@@ -156,6 +180,16 @@ public:
         cells_.clear();
         base_ = 0;
         dead_ = 0;
+        runs_.clear();
+        bytes_.clear();
+        pens_.clear();
+        pen_ix_.clear();
+        last_pen_ = 0;
+        live_pens_ = 0;
+        live_runs_ = runs_freed_ = 0;
+        rbase_ = bbase_ = 0;
+        rdead_ = bdead_ = 0;
+        forget_run();
         front_ = 0;
         head_rows_ = 0;
         open_ = false;
@@ -232,7 +266,7 @@ public:
         for (std::size_t li = front_; li < lines_.size(); ++li) {
             const Line &ln = lines_[li];
             const bool last_open = li + 1 == lines_.size() && open_;
-            const auto cellf = [&](std::uint32_t i) -> const Cell & { return cell(ln, i); };
+            const auto cellf = [&](std::uint32_t i) -> Cell { return cell(ln, i); };
             std::uint32_t at = li == front_ && head_rows_ > 0 ? row_off(li, head_rows_) : 0;
             do {
                 const std::uint32_t take = at < ln.len ? take_at(cellf, ln.len, at, w_) : 0;
@@ -281,7 +315,8 @@ public:
             const std::uint32_t keep = static_cast<std::uint32_t>(total_ - start_[li] - n);
             Line &ln = lines_[li];
             const std::uint32_t cut = row_off(li, keep);
-            if (!ln.chunk) dead_ += ln.len - cut;
+            if (ln.packed) cut_packed(ln, cut);
+            else if (!ln.chunk) dead_ += ln.len - cut;
             ln.len = cut;
             total_ = start_[li] + keep;
             open_ = true;
@@ -316,7 +351,7 @@ public:
                 continue;
             }
             edits_.clear();
-            const auto cellf = [&](std::uint32_t i) -> const Cell & { return cell(ln, i); };
+            const auto cellf = [&](std::uint32_t i) -> Cell { return cell(ln, i); };
             std::uint32_t at = 0, shift = 0, last_at = 0;
             do {
                 const std::uint32_t take = take_at(cellf, ln.len, at, w_);
@@ -345,7 +380,7 @@ public:
             // The common case for agent output -- and it used to copy and
             // compare the whole line, every line like it, on every resize.
             if (edits_.empty() && pad && t + 1 == ln.len) {
-                const Cell &sp = cell(ln, t);
+                const Cell sp = cell(ln, t);
                 Cell want{};
                 want.pen = cell(ln, t - 1).pen;
                 want.width = 0;
@@ -379,9 +414,7 @@ public:
                 if (same) continue;
             }
             release(ln);
-            ln.skip = 0;
-            ln.off = put_owned(next.data(), static_cast<std::uint32_t>(next.size()));
-            ln.len = static_cast<std::uint32_t>(next.size());
+            put_owned(ln, next.data(), static_cast<std::uint32_t>(next.size()));
             changed = true;
         }
         if (changed) set_width(w_);
@@ -389,16 +422,36 @@ public:
 
 private:
     struct Line {
-        FrozenPtr chunk;          // null: owned (cells_[off - base_])
+        FrozenPtr chunk;          // null: owned (cells_[off - base_], or packed: bytes_[off - bbase_])
         std::uint64_t off = 0;    // owned: virtual offset; in place: slot of the first row
+        std::uint64_t roff = 0;   // packed: virtual offset of its first run in runs_
         std::uint32_t len = 0;
         std::uint32_t skip = 0;   // in place: cells of the first slot before the content
+        std::uint32_t nruns = 0;  // packed: its style runs
         bool wide = true;         // may hold a width-2 glyph: rows are walked
+        bool packed = false;      // owned as a byte a cell plus style runs
+    };
+    /// `count` cells of one style: the pen (an index into the palette pens_:
+    /// a Pen is 16 bytes and a line has few, the scrollback few distinct
+    /// ones) and the link. Eight bytes a run.
+    struct Run {
+        std::uint32_t count;
+        std::uint16_t pen;
+        std::uint16_t link;
+    };
+    static_assert(sizeof(Run) == 8);
+    struct PenHash {
+        std::size_t operator()(const Pen &p) const noexcept {
+            std::uint64_t a[2];
+            std::memcpy(a, &p, sizeof a);
+            return static_cast<std::size_t>((a[0] * 0x9E3779B97F4A7C15ull) ^ (a[1] + (a[0] >> 29)));
+        }
     };
     struct Edit { std::uint32_t at; bool spacer; };
     std::vector<Edit> edits_;
 
-    [[nodiscard]] const Cell &cell(const Line &ln, std::uint32_t i) const noexcept {
+    [[nodiscard]] Cell cell(const Line &ln, std::uint32_t i) const noexcept {
+        if (ln.packed) return packed_cell(ln, find_run(ln, i).first, i);
         if (!ln.chunk) return cells_[static_cast<std::size_t>(ln.off - base_) + i];
         const Frozen &f = *ln.chunk;
         const std::uint64_t q = ln.skip + static_cast<std::uint64_t>(i);
@@ -407,9 +460,38 @@ private:
         if (slot >= f.cap) slot -= f.cap;
         return f.data[slot * cols + static_cast<std::size_t>(q % cols)];
     }
+    /// Cell i of a packed line, whose run (index in the line) is k.
+    [[nodiscard]] Cell packed_cell(const Line &ln, std::uint32_t k, std::uint32_t i) const noexcept {
+        const Run &r = runs_[static_cast<std::size_t>(ln.roff - rbase_) + k];
+        Cell c;
+        c.cp = bytes_[static_cast<std::size_t>(ln.off - bbase_) + i];
+        c.pen = pens_[r.pen];
+        c.link = r.link;
+        return c;
+    }
+    /// The run of a packed line holding cell i, and that run's first cell.
+    /// Reads walk (row after row, cell after cell, or back over trailing
+    /// blanks), so the search steps from the last run found: O(1) a read in
+    /// a scan, and a line has a handful of runs anyway.
+    [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> find_run(const Line &ln, std::uint32_t i) const noexcept {
+        const Run *r = runs_.data() + (ln.roff - rbase_);
+        std::uint32_t k = 0, start = 0;
+        if (hint_roff_ == ln.roff) { k = hint_rk_; start = hint_rstart_; }
+        while (i < start) { --k; start -= r[k].count; }
+        while (i - start >= r[k].count) { start += r[k].count; ++k; }
+        hint_roff_ = ln.roff; hint_rk_ = k; hint_rstart_ = start;
+        return {k, start};
+    }
+    /// Run offsets moved or counts changed under the hint: drop it.
+    void forget_run() noexcept { hint_roff_ = ~std::uint64_t{0}; }
     /// Cells [at, at + n) of a line: in place when they're in one piece.
     [[nodiscard]] const Cell *row_cells(const Line &ln, std::uint32_t at, std::uint32_t n, std::vector<Cell> &scratch) const {
         if (n == 0) return nullptr;
+        if (ln.packed) {
+            scratch.resize(n);
+            copy(ln, at, n, scratch.data());
+            return scratch.data();
+        }
         if (!ln.chunk) return cells_.data() + (ln.off - base_) + at;
         const Frozen &f = *ln.chunk;
         const std::size_t cols = static_cast<std::size_t>(f.cols);
@@ -425,6 +507,26 @@ private:
     }
     void copy(const Line &ln, std::uint32_t at, std::uint32_t n, Cell *dst) const noexcept {
         if (n == 0) return;
+        if (ln.packed) {   // decode: one run lookup, then run after run
+            auto [k, start] = find_run(ln, at);
+            const Run *r = runs_.data() + (ln.roff - rbase_);
+            const std::uint8_t *b = bytes_.data() + (ln.off - bbase_);
+            std::uint32_t i = at;
+            const std::uint32_t end = at + n;
+            while (i < end) {
+                const std::uint32_t stop = std::min(end, start + r[k].count);
+                Cell c;
+                c.pen = pens_[r[k].pen];
+                c.link = r[k].link;
+                for (; i < stop; ++i) {
+                    c.cp = b[i];
+                    *dst++ = c;
+                }
+                if (i < end) { start += r[k].count; ++k; }
+            }
+            hint_roff_ = ln.roff; hint_rk_ = k; hint_rstart_ = start;
+            return;
+        }
         if (!ln.chunk) {
             std::memcpy(dst, cells_.data() + (ln.off - base_) + at, static_cast<std::size_t>(n) * sizeof(Cell));
             return;
@@ -449,7 +551,7 @@ private:
         if (!ln.wide) return (ln.len + static_cast<std::uint32_t>(w) - 1) / static_cast<std::uint32_t>(w);
         std::uint32_t r = 0, at = 0;
         do {
-            at += take_at([&](std::uint32_t i) -> const Cell & { return cell(ln, i); }, ln.len, at, w);
+            at += take_at([&](std::uint32_t i) -> Cell { return cell(ln, i); }, ln.len, at, w);
             ++r;
         } while (at < ln.len);
         return r;
@@ -461,7 +563,7 @@ private:
         std::uint32_t at = 0, i = 0;
         if (hint_line_ == li && hint_w_ == w_ && hint_seq_ == seq_ && hint_row_ <= r) { at = hint_at_; i = hint_row_; }
         for (; i < r && at < ln.len; ++i)
-            at += take_at([&](std::uint32_t j) -> const Cell & { return cell(ln, j); }, ln.len, at, w_);
+            at += take_at([&](std::uint32_t j) -> Cell { return cell(ln, j); }, ln.len, at, w_);
         hint_line_ = li; hint_row_ = r; hint_at_ = at; hint_w_ = w_; hint_seq_ = seq_;
         return at;
     }
@@ -469,7 +571,7 @@ private:
         const Line &ln = lines_[li];
         const std::uint32_t at = row_off(li, r);
         if (!ln.wide) return {at, std::min<std::uint32_t>(static_cast<std::uint32_t>(w_), ln.len - at)};
-        const std::uint32_t take = at < ln.len ? take_at([&](std::uint32_t j) -> const Cell & { return cell(ln, j); }, ln.len, at, w_) : 0;
+        const std::uint32_t take = at < ln.len ? take_at([&](std::uint32_t j) -> Cell { return cell(ln, j); }, ln.len, at, w_) : 0;
         return {at, take};
     }
     [[nodiscard]] std::pair<std::size_t, std::uint32_t> locate(std::uint64_t k) const noexcept {
@@ -487,18 +589,127 @@ private:
         ++seq_;
         return first_id_ + lines_.size() - 1;
     }
-    std::uint64_t put_owned(const Cell *c, std::uint32_t n) {
-        const std::uint64_t at = base_ + cells_.size();
+    /// A cell the packed encoding holds exactly: one byte of glyph, single
+    /// width, no cluster marks (its pen and link go to the run).
+    [[nodiscard]] static bool packable(const Cell &c) noexcept {
+        return c.width == 1 && c.marks == 0 && c.cp < 0x100;
+    }
+    /// The pen's index in the table, adding it; -1 when the table is full
+    /// (the caller stores the line raw: a u16 index names 65536 pens).
+    [[nodiscard]] std::int32_t pen_index(const Pen &p) {
+        if (last_pen_ < pens_.size() && pens_[last_pen_] == p) return static_cast<std::int32_t>(last_pen_);
+        if (const auto it = pen_ix_.find(p); it != pen_ix_.end()) {
+            last_pen_ = it->second;
+            return it->second;
+        }
+        if (pens_.size() >= kMaxPens) return -1;
+        last_pen_ = static_cast<std::uint16_t>(pens_.size());
+        pen_ix_.emplace(p, last_pen_);
+        pens_.push_back(p);
+        return last_pen_;
+    }
+    /// Encode c[0, n) at the end of runs_/bytes_, continuing `last` (the
+    /// line's last run, if it is the arena's last) where pen and link match.
+    /// False -- and the arenas as they were -- if the pen table filled.
+    [[nodiscard]] bool encode(const Cell *c, std::uint32_t n, bool merge_last) {
+        const std::size_t r0 = runs_.size(), b0 = bytes_.size();
+        const std::uint32_t count0 = merge_last ? runs_.back().count : 0;
+        bytes_.resize(b0 + n);
+        std::uint8_t *b = bytes_.data() + b0;
+        for (std::uint32_t i = 0; i < n; ++i) {
+            b[i] = static_cast<std::uint8_t>(c[i].cp);
+            if ((merge_last || runs_.size() > r0) && runs_.back().link == c[i].link && pens_[runs_.back().pen] == c[i].pen) {
+                ++runs_.back().count;
+                continue;
+            }
+            const std::int32_t p = pen_index(c[i].pen);
+            if (p < 0) {
+                runs_.resize(r0);
+                if (merge_last) runs_.back().count = count0;
+                bytes_.resize(b0);
+                return false;
+            }
+            runs_.push_back(Run{1, static_cast<std::uint16_t>(p), c[i].link});
+        }
+        return true;
+    }
+    /// Store c[0, n) as line `ln`'s owned content (ln holds nothing now):
+    /// packed when every cell packs and the pen table has room, else raw.
+    void put_owned(Line &ln, const Cell *c, std::uint32_t n) {
+        ln.chunk.reset();
+        ln.skip = 0;
+        ln.len = n;
+        ln.packed = false;
+        ln.nruns = 0;
+        forget_run();
+        if (packing_ && n > 0 && std::all_of(c, c + n, packable)) {
+            // a full pen table gets one garbage collection (if it is mostly
+            // garbage: amortised) before the line gives up and goes raw
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                const std::uint64_t roff = rbase_ + runs_.size(), boff = bbase_ + bytes_.size();
+                if (encode(c, n, false)) {
+                    ln.packed = true;
+                    ln.off = boff;
+                    ln.roff = roff;
+                    ln.nruns = static_cast<std::uint32_t>(rbase_ + runs_.size() - roff);
+                    ln.wide = false;   // all single width: rows are plain ceil(len / W)
+                    return;
+                }
+                if (attempt > 0 || !pens_due()) break;
+                compact_packed();
+            }
+        }
+        ln.off = base_ + cells_.size();
         cells_.insert(cells_.end(), c, c + n);
-        return at;
+    }
+    /// Grow a packed line in place by c[0, n): only when it is last in both
+    /// arenas and the cells pack. False leaves it untouched (re-encode it).
+    [[nodiscard]] bool append_packed(Line &ln, const Cell *c, std::uint32_t n) {
+        if (!packing_ || ln.off + ln.len != bbase_ + bytes_.size() || ln.roff + ln.nruns != rbase_ + runs_.size())
+            return false;
+        if (!std::all_of(c, c + n, packable)) return false;
+        forget_run();
+        if (!encode(c, n, ln.nruns > 0)) return false;
+        ln.len += n;
+        ln.nruns = static_cast<std::uint32_t>(rbase_ + runs_.size() - ln.roff);
+        return true;
+    }
+    /// The raw half of extend_open: cells at the end of cells_.
+    void extend_raw(Line &ln, const Cell *c, std::uint32_t n) {
+        if (ln.off + ln.len != base_ + cells_.size()) {   // not at the end: move it there
+            const std::uint64_t at = base_ + cells_.size();
+            cells_.insert(cells_.end(), cells_.begin() + static_cast<std::ptrdiff_t>(ln.off - base_),
+                          cells_.begin() + static_cast<std::ptrdiff_t>(ln.off - base_ + ln.len));
+            dead_ += ln.len;
+            ln.off = at;
+        }
+        cells_.insert(cells_.end(), c, c + n);
+        ln.len += n;
+        ln.wide = true;
+    }
+    /// A packed line keeps only its first `keep` cells (the rest: dead, or
+    /// handed back to the arenas when they end there).
+    void cut_packed(Line &ln, std::uint32_t keep) {
+        std::uint32_t nr = 0;
+        if (keep > 0) {
+            const auto [k, start] = find_run(ln, keep - 1);
+            runs_[static_cast<std::size_t>(ln.roff - rbase_) + k].count = keep - start;
+            nr = k + 1;
+        }
+        forget_run();
+        if (ln.roff + ln.nruns == rbase_ + runs_.size()) runs_.resize(static_cast<std::size_t>(ln.roff - rbase_) + nr);
+        else rdead_ += ln.nruns - nr;
+        runs_freed_ += ln.nruns - nr;
+        if (ln.off + ln.len == bbase_ + bytes_.size()) bytes_.resize(static_cast<std::size_t>(ln.off - bbase_) + keep);
+        else bdead_ += ln.len - keep;
+        ln.nruns = nr;
+        ln.len = keep;
     }
     void own(Line &ln) {
         if (!ln.chunk) return;
         std::vector<Cell> tmp(ln.len);
         copy(ln, 0, ln.len, tmp.data());
-        ln.chunk.reset();
-        ln.skip = 0;
-        ln.off = put_owned(tmp.data(), ln.len);
+        put_owned(ln, tmp.data(), static_cast<std::uint32_t>(tmp.size()));
     }
     void erase_at(std::size_t li, std::uint32_t i) {
         Line &ln = lines_[li];
@@ -506,15 +717,19 @@ private:
         copy(ln, 0, ln.len, tmp.data());
         tmp.erase(tmp.begin() + i);
         release(ln);
-        ln.chunk.reset();
-        ln.skip = 0;
-        ln.off = put_owned(tmp.data(), static_cast<std::uint32_t>(tmp.size()));
-        ln.len = static_cast<std::uint32_t>(tmp.size());
+        put_owned(ln, tmp.data(), static_cast<std::uint32_t>(tmp.size()));
         ++seq_;
     }
     void release(Line &ln) {
-        if (!ln.chunk) dead_ += ln.len;
+        if (ln.packed) {
+            cut_packed(ln, 0);
+            ln.packed = false;
+        } else if (!ln.chunk) {
+            dead_ += ln.len;
+        }
         ln.chunk.reset();
+        ln.skip = 0;
+        ln.off = base_ + cells_.size();   // a raw, empty line: nothing to read anywhere
         ln.len = 0;   // counted once; a released line holds nothing
     }
     void drop_back() {
@@ -530,6 +745,20 @@ private:
         const std::uint32_t cut = row_off(front_, head_rows_);
         if (ln.chunk) {
             ln.skip += cut;
+        } else if (ln.packed) {   // cut the head off its runs and bytes, still packed
+            std::uint32_t k = ln.nruns;
+            if (cut < ln.len) {
+                const auto [rk, start] = find_run(ln, cut);
+                runs_[static_cast<std::size_t>(ln.roff - rbase_) + rk].count -= cut - start;
+                k = rk;
+            }
+            forget_run();
+            ln.roff += k;
+            ln.nruns -= k;
+            rdead_ += k;
+            runs_freed_ += k;
+            ln.off += cut;
+            bdead_ += cut;
         } else {
             ln.off += cut;
             dead_ += cut;
@@ -547,18 +776,20 @@ private:
             first_id_ += front_;
             front_ = 0;
         }
+        for (std::size_t i = 0; i < front_; ++i) lines_[i].len = 0;   // dead: nothing to read
+        compact_packed();
         if (dead_ * 2 < cells_.size() + 1) return;
         // Only LIVE lines [front_, end) own cells: an evicted line awaiting
         // erasure keeps a stale offset (and, released, no chunk -- it would
         // pass for owned and copy cells that are gone).
         std::vector<Cell> keep;
         std::uint64_t live = 0;
-        for (std::size_t i = front_; i < lines_.size(); ++i) if (!lines_[i].chunk) live += lines_[i].len;
+        for (std::size_t i = front_; i < lines_.size(); ++i) if (!lines_[i].chunk && !lines_[i].packed) live += lines_[i].len;
         keep.reserve(static_cast<std::size_t>(live));
         const std::uint64_t nb = base_ + cells_.size();   // new virtual base: offsets stay unique
         for (std::size_t i = front_; i < lines_.size(); ++i) {
             Line &ln = lines_[i];
-            if (ln.chunk) continue;
+            if (ln.chunk || ln.packed) continue;
             const std::uint64_t at = nb + keep.size();
             keep.insert(keep.end(), cells_.begin() + static_cast<std::ptrdiff_t>(ln.off - base_),
                         cells_.begin() + static_cast<std::ptrdiff_t>(ln.off - base_ + ln.len));
@@ -568,6 +799,59 @@ private:
         cells_ = std::move(keep);
         base_ = nb;
         dead_ = 0;
+    }
+    /// The pen table wants a rebuild: big, and either mostly added since the
+    /// last (more than double what was live then) or with as many runs
+    /// freed since as were live then -- a full table of pens that were live
+    /// once must still be collected when their lines go, or every new line
+    /// would be forced raw for the rest of the session. Both keep the
+    /// O(live runs) rebuild amortised against the work since the last.
+    [[nodiscard]] bool pens_due() const noexcept {
+        return pens_.size() >= kMaxPens / 2 && (pens_.size() > 2 * live_pens_ || runs_freed_ > live_runs_);
+    }
+    /// The packed arenas' compaction, on the same terms as cells_'s: once
+    /// either is half dead. The pen table is rebuilt in the same pass from
+    /// the live runs alone (and the pass runs for that alone when due).
+    void compact_packed() {
+        const bool runs_due = rdead_ * 2 >= runs_.size() + 1 || bdead_ * 2 >= bytes_.size() + 1;
+        if (!runs_due && !pens_due()) return;
+        for (std::size_t i = 0; i < front_; ++i) { lines_[i].packed = false; lines_[i].nruns = 0; }
+        std::vector<Run> runs;
+        std::vector<std::uint8_t> bytes;
+        std::uint64_t nr = 0, nby = 0;
+        for (std::size_t i = front_; i < lines_.size(); ++i)
+            if (lines_[i].packed) { nr += lines_[i].nruns; nby += lines_[i].len; }
+        runs.reserve(static_cast<std::size_t>(nr));
+        bytes.reserve(static_cast<std::size_t>(nby));
+        std::vector<Pen> old_pens = std::move(pens_);
+        pens_.clear();
+        pen_ix_.clear();
+        last_pen_ = 0;
+        const std::uint64_t nrb = rbase_ + runs_.size(), nbb = bbase_ + bytes_.size();   // offsets stay unique
+        for (std::size_t i = front_; i < lines_.size(); ++i) {
+            Line &ln = lines_[i];
+            if (!ln.packed) continue;
+            const Run *r = runs_.data() + (ln.roff - rbase_);
+            const std::uint64_t ro = nrb + runs.size(), bo = nbb + bytes.size();
+            for (std::uint32_t k = 0; k < ln.nruns; ++k) {
+                // (never full: at most the pens the old table already held)
+                const std::int32_t p = pen_index(old_pens[r[k].pen]);
+                runs.push_back(Run{r[k].count, static_cast<std::uint16_t>(p), r[k].link});
+            }
+            const std::uint8_t *b = bytes_.data() + (ln.off - bbase_);
+            bytes.insert(bytes.end(), b, b + ln.len);
+            ln.roff = ro;
+            ln.off = bo;
+        }
+        runs_ = std::move(runs);
+        bytes_ = std::move(bytes);
+        rbase_ = nrb;
+        bbase_ = nbb;
+        rdead_ = bdead_ = 0;
+        live_pens_ = pens_.size();
+        live_runs_ = runs_.size();
+        runs_freed_ = 0;
+        forget_run();
     }
     void dirty() { ++seq_; if (w_ > 0) set_width(w_); }
 
@@ -579,6 +863,20 @@ private:
     std::uint64_t first_id_ = 0;         // id of lines_[0]
     std::vector<Cell> cells_;            // owned lines' cells (with holes; compacted)
     std::uint64_t base_ = 0, dead_ = 0;
+    // Packed lines: their style runs and their glyph bytes, each with a
+    // virtual base and a dead count, compacted like cells_.
+    std::vector<Run> runs_;
+    std::vector<std::uint8_t> bytes_;
+    std::uint64_t rbase_ = 0, rdead_ = 0, bbase_ = 0, bdead_ = 0;
+    // The pens packed runs name, and the way back (garbage-collected by
+    // compact_packed; live_pens_: its size after the last rebuild).
+    static constexpr std::size_t kMaxPens = std::size_t{1} << 16;
+    std::vector<Pen> pens_;
+    std::unordered_map<Pen, std::uint16_t, PenHash> pen_ix_;
+    std::uint16_t last_pen_ = 0;
+    std::size_t live_pens_ = 0;
+    std::uint64_t live_runs_ = 0, runs_freed_ = 0;   // runs at the last rebuild, and freed since
+    bool packing_ = true;
     bool open_ = false;                  // the last line soft-wraps into what follows
     std::int32_t w_ = 0;
     std::uint64_t seq_ = 0;
@@ -586,6 +884,10 @@ private:
     mutable std::uint32_t hint_row_ = 0, hint_at_ = 0;
     mutable std::int32_t hint_w_ = 0;
     mutable std::uint64_t hint_seq_ = 0;
+    // find_run's: the packed line (its run and byte offsets) last searched,
+    // the run found and that run's first cell
+    mutable std::uint64_t hint_roff_ = ~std::uint64_t{0};
+    mutable std::uint32_t hint_rk_ = 0, hint_rstart_ = 0;
 };
 
 }  // namespace toe::term
