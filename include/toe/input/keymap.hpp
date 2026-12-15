@@ -32,8 +32,10 @@ struct KeyContext {
 
 // A stack buffer large enough for any single key encoding. Legacy longest is a
 // modified function key (ESC [ 24 ; 14 ~ = 9 bytes); the Kitty CSI-u form with
-// an alternate codepoint + modifiers + event type is longer, so size for that.
-using KeyBuf = std::array<char, 48>;
+// alternate keys, modifiers, an event type and associated text is longer
+// (ESC [ 57399:1114111:1114111 ; 256:3 ; cp:cp:cp u), so size for that. A
+// key's associated text that doesn't fit is dropped from the report.
+using KeyBuf = std::array<char, 128>;
 
 // Encode `ev` into `buf`, returning the written bytes. The span is a view into
 // `buf`, valid for as long as `buf` lives. Empty span == nothing to send.
