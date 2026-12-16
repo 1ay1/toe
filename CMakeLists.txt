@@ -41,8 +41,9 @@ include(GNUInstallDirs)
 
 # Warning flags applied to toe's own TUs (not propagated to consumers).
 # cl takes none of the GCC spellings (D8021 on -Wextra): /W4 is its -Wall -Wextra.
+# (/utf-8: read the sources as what they are, not the system code page.)
 if(MSVC)
-  set(TOE_WARNINGS /W4)
+  set(TOE_WARNINGS /W4 /utf-8)
 else()
   set(TOE_WARNINGS -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
 endif()
