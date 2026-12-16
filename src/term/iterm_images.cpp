@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 
 namespace toe::term {
 
@@ -25,10 +27,19 @@ struct Size {
 Size parse_size(std::string_view s) {
     Size r;
     if (s.empty() || s == "auto") return r;
-    double v = 0;
-    const auto res = std::from_chars(s.data(), s.data() + s.size(), v);
-    if (res.ec != std::errc{} || v <= 0) return r;
-    const std::string_view unit{res.ptr, static_cast<std::size_t>(s.data() + s.size() - res.ptr)};
+    // strtod, not floating-point from_chars: Apple's libc++ marks that one
+    // unavailable below macOS 26. A size must lead with a digit or '.', which
+    // keeps strtod's "inf", "nan" and signs out; hex floats are refused below.
+    if (s.front() < '0' || s.front() > '9') {
+        if (s.front() != '.') return r;
+    }
+    const std::string text{s};
+    if (text.size() > 1 && (text[1] == 'x' || text[1] == 'X')) return r;   // hex float
+    char* end = nullptr;
+    errno = 0;
+    const double v = std::strtod(text.c_str(), &end);
+    if (end == text.c_str() || errno == ERANGE || !std::isfinite(v) || v <= 0) return r;
+    const std::string_view unit = s.substr(static_cast<std::size_t>(end - text.c_str()));
     if (unit.empty()) r.kind = Size::cells;
     else if (unit == "px") r.kind = Size::pixels;
     else if (unit == "%") r.kind = Size::percent;
