@@ -95,7 +95,7 @@ property of the library, not of the tests.
 | effects | `core/tea.hpp` | the closed `Cmd` / `Msg` sum types |
 | parser | `vt/parser.hpp` | Williams DEC state machine → typed actions; `PrintRun` batches ASCII; `simd_scan.hpp` vectorizes the scan for the next control byte |
 | grid | `term/rowring.hpp` | **one** arena for the viewport and the newest history rows: a scroll is pointer arithmetic plus blanking one row, never a per-line memcpy. It holds a few hundred history rows, so what output writes into stays in cache; narrow output (`yes`) grows it to the whole cap, where recycling a row is cheapest |
-| history | `term/linelog.hpp` | scrollback as **logical lines**, rows a view at the current width: a resize never re-wraps history, so it costs O(screen) at any scrollback size. Rows spill into it from the ring as they age, packed -- one byte a cell plus style runs for Latin-1 text (10k 60-column lines: 1.3 MB, not 15 MB) |
+| history | `term/linelog.hpp` | scrollback as **logical lines**, rows a view at the current width: a resize never re-wraps history, so it costs O(screen) at any scrollback size. Rows spill into it from the ring as they age, packed -- one byte a cell plus style runs for Latin-1 text (10k 60-column lines: 1.3 MB, not 15 MB), a 4-byte glyph word a cell for the rest (CJK, emoji, marks: 6x smaller than raw cells) |
 | screen | `term/screen.hpp` | the reduction target — modes, margins, tabs, selection, search, reflow |
 | colour | `term/palette.hpp` | the xterm 256 table and `Color` → `Rgb` resolution |
 | reducer | `term/update.hpp` | `feed_output` — the public entry point |

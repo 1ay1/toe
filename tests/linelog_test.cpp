@@ -332,13 +332,22 @@ void which_pack() {
     wide[3].width = 2;
     wide[4] = Cell{};
     wide[4].width = 0;
-    expect(!packs(wide), "a wide glyph stays raw");
+    expect(packs(wide), "a wide glyph packs (glyph words)");
     auto marked = plain;
     marked[5].marks = 7;
-    expect(!packs(marked), "marks stay raw");
+    expect(packs(marked), "marks pack (glyph words)");
+    auto many_marks = plain;
+    many_marks[5].marks = 600;
+    expect(!packs(many_marks), "a mark index past nine bits stays raw");
     auto greek = plain;
     greek[6].cp = U'\x3bb';
-    expect(!packs(greek), "non-Latin-1 stays raw");
+    expect(packs(greek), "non-Latin-1 packs (glyph words)");
+    auto emoji = plain;
+    emoji[8].cp = U'\x1F600';
+    emoji[8].width = 2;
+    emoji[8].marks = 511;
+    emoji[9] = Cell{};
+    emoji[9].width = 0;
     // pens and links: every cell must come back exactly
     std::vector<Cell> styled;
     for (int i = 0; i < 9; ++i) {
@@ -347,7 +356,7 @@ void which_pack() {
     }
     expect(packs(styled), "mixed pens/links pack");
     Ref ref;
-    ref.lines = {plain, latin, wide, marked, greek, styled, {}};
+    ref.lines = {plain, latin, wide, marked, many_marks, greek, emoji, styled, {}};
     LineLog l;
     for (const auto &ln : ref.lines) l.push_owned(ln.data(), static_cast<std::uint32_t>(ln.size()), false);
     for (std::int32_t w = 1; w <= 50; ++w) { l.set_width(w); check(l, ref, w, "which_pack", 0); }
@@ -395,18 +404,20 @@ void extend_in_place() {
         r2.open = false;
         for (std::int32_t w = 1; w <= 30; ++w) { m.set_width(w); check(m, r2, w, "extend in-place line", 0); }
     }
-    // a wide glyph: the whole line re-encodes raw, then grows raw
+    // a wide glyph: the whole line re-encodes as glyph words, then grows so
     std::vector<Cell> wide(2);
     wide[0].cp = U'\x4e2d';
     wide[0].width = 2;
     wide[1].width = 0;
     l.extend_open(wide.data(), 2, true);
     ref.lines.back().insert(ref.lines.back().end(), wide.begin(), wide.end());
-    expect(l.bytes_used() > 10000 * sizeof(Cell), "a wide glyph re-encodes the line raw");
+    expect(l.bytes_used() > 10000 * 4 && l.bytes_used() < 10000 * 8, "a wide glyph re-encodes the line as words");
+    const std::size_t before = l.bytes_used();
     l.extend_open(chunk.data(), static_cast<std::uint32_t>(chunk.size()), false);
+    expect(l.bytes_used() < before + chunk.size() * 8, "a word line grows in place");
     ref.lines.back().insert(ref.lines.back().end(), chunk.begin(), chunk.end());
     ref.open = false;
-    for (const std::int32_t w : {1, 2, 3, 9, 80, 333}) { l.set_width(w); check(l, ref, w, "extend raw", 0); }
+    for (const std::int32_t w : {1, 2, 3, 9, 80, 333}) { l.set_width(w); check(l, ref, w, "extend words", 0); }
 }
 
 /// Rows evicted from the head of a packed line, settled at a width change;

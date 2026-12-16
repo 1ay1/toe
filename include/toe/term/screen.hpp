@@ -86,6 +86,9 @@ public:
     /// History rows the row ring holds before spilling (the rest is the
     /// log's): the spare, or the whole cap while grown for narrow output.
     [[nodiscard]] std::size_t ring_history_capacity() const noexcept { return ring_spare(); }
+    /// Heap bytes the history spilled out of the ring takes (the line log's
+    /// arenas and tables; see LineLog::bytes_used).
+    [[nodiscard]] std::size_t log_bytes() const noexcept { return log_.bytes_used(); }
     /// Bring history rows down into spare screen rows on a resize (see
     /// Config::pull_history_on_resize). Off for a pty that repaints the viewport.
     void set_pull_history_on_resize(bool on) noexcept { pull_history_ = on; }

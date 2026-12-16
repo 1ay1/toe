@@ -28,9 +28,12 @@
 // text (one byte a glyph, no marks, no wide glyph) in a few styles. Such a
 // line is held as a byte a cell (bytes_) plus style runs (runs_: a count, a
 // palette index for the pen, the link) -- ~1 byte a cell, not 24, so a 10k-
-// line scrollback is a megabyte, not fifteen. Any other line stays raw
-// cells (cells_). Reads synthesise the same Cell by value, so nothing above
-// can tell the two apart; an open line extended at the arenas' end appends
+// line scrollback is a megabyte, not fifteen. A line of any other glyphs
+// (CJK, emoji, a wide lead and its spacer, a cluster of marks) packs as a
+// 4-byte word a cell instead: the code point, the width and the cluster's
+// mark index (when it is under 512). Only what fits neither stays raw cells
+// (cells_). Reads synthesise the same Cell by value, so nothing above
+// can tell them apart; an open line extended at the arenas' end appends
 // in place (O(appended)), whichever way it is held.
 //
 // Exactness: every row reads back as re-wrapping its line would paint it
@@ -316,15 +319,17 @@ public:
             if (n < left) { head_rows_ += static_cast<std::uint32_t>(n); break; }
             n -= left;
             Line &ln = lines_[front_];
-            if (ln.packed && ln.roff + ln.nruns != rbase_ + runs_.size() && ln.off + ln.len != bbase_ + bytes_.size()) {
+            if (ln.packed && ln.roff + ln.nruns != rbase_ + runs_.size() &&
+                ln.off + std::uint64_t{ln.len} * ln.gw != bbase_ + bytes_.size()) {
                 // the usual line at the cap: packed, with lines after it in
                 // both arenas -- its runs and bytes just become dead (as
                 // release would, minus the calls)
                 rdead_ += ln.nruns;
                 runs_freed_ += ln.nruns;
-                bdead_ += ln.len;
+                bdead_ += std::uint64_t{ln.len} * ln.gw;
                 if (hint_roff_ == ln.roff) forget_run();
                 ln.packed = false;
+                ln.gw = 1;
                 ln.nruns = 0;
                 ln.skip = 0;
                 ln.off = base_ + cells_.size();
@@ -485,6 +490,7 @@ private:
         std::uint32_t nruns = 0;  // packed: its style runs
         bool wide = true;         // may hold a width-2 glyph: rows are walked
         bool packed = false;      // owned as a byte a cell plus style runs
+        std::uint8_t gw = 1;      // packed: bytes_ a cell (1: Latin-1; 4: a glyph word)
     };
     static_assert(std::is_trivially_copyable_v<Line>);
     /// `count` cells of one style: the pen (an index into the palette pens_:
@@ -522,7 +528,9 @@ private:
     [[nodiscard]] Cell packed_cell(const Line &ln, std::uint32_t k, std::uint32_t i) const noexcept {
         const Run &r = runs_[static_cast<std::size_t>(ln.roff - rbase_) + k];
         Cell c;
-        c.cp = bytes_[static_cast<std::size_t>(ln.off - bbase_) + i];
+        const std::uint8_t *b = bytes_.data() + (ln.off - bbase_);
+        if (ln.gw == 1) c.cp = b[i];
+        else unword(load_word(b, i), c);
         c.pen = pens_[r.pen];
         c.link = r.link;
         return c;
@@ -576,9 +584,16 @@ private:
                 Cell c;
                 c.pen = pens_[r[k].pen];
                 c.link = r[k].link;
-                for (; i < stop; ++i) {
-                    c.cp = b[i];
-                    *dst++ = c;
+                if (ln.gw == 1) {
+                    for (; i < stop; ++i) {
+                        c.cp = b[i];
+                        *dst++ = c;
+                    }
+                } else {
+                    for (; i < stop; ++i) {
+                        unword(load_word(b, i), c);
+                        *dst++ = c;
+                    }
                 }
                 if (i < end) { start += r[k].count; ++k; }
             }
@@ -656,6 +671,26 @@ private:
     [[nodiscard]] static bool packable(const Cell &c) noexcept {
         return c.width == 1 && c.marks == 0 && c.cp < 0x100;
     }
+    /// A cell a glyph word holds exactly: any code point and width, and a
+    /// cluster whose mark index fits nine bits.
+    static constexpr std::uint32_t kWordMarks = 1u << 9;
+    [[nodiscard]] static bool packable_word(const Cell &c) noexcept {
+        return c.cp < 0x200000 && c.marks < kWordMarks;
+    }
+    [[nodiscard]] static std::uint32_t word_of(const Cell &c) noexcept {
+        return static_cast<std::uint32_t>(c.cp) | (static_cast<std::uint32_t>(c.width) << 21) |
+               (static_cast<std::uint32_t>(c.marks) << 23);
+    }
+    static void unword(std::uint32_t w, Cell &c) noexcept {
+        c.cp = static_cast<char32_t>(w & 0x1FFFFFu);
+        c.width = static_cast<std::uint16_t>((w >> 21) & 3u);
+        c.marks = static_cast<std::uint16_t>(w >> 23) & 0x1FFu;
+    }
+    [[nodiscard]] static std::uint32_t load_word(const std::uint8_t *b, std::uint32_t i) noexcept {
+        std::uint32_t w;
+        std::memcpy(&w, b + 4 * static_cast<std::size_t>(i), sizeof w);
+        return w;
+    }
     /// The pen's index in the table, adding it; -1 when the table is full
     /// (the caller stores the line raw: a u16 index names 65536 pens).
     [[nodiscard]] std::int32_t pen_index(const Pen &p) {
@@ -670,13 +705,33 @@ private:
         pens_.push_back(p);
         return last_pen_;
     }
-    /// Encode c[0, n) at the end of runs_/bytes_, continuing `last` (the
-    /// line's last run, if it is the arena's last) where pen and link match.
-    /// False -- and the arenas as they were -- if the pen table filled.
-    [[nodiscard]] bool encode(const Cell *c, std::uint32_t n, bool merge_last) {
+    /// Encode c[0, n) at the end of runs_/bytes_, `gw` bytes a cell,
+    /// continuing `last` (the line's last run, if it is the arena's last)
+    /// where pen and link match. Else the arenas as they were, and why: the
+    /// pen table filled, or (glyph words: checked as they are written, the
+    /// line read once) a cell fits no word. `wide`: set if any cell is not
+    /// single width (words; a byte is).
+    enum class Enc : std::uint8_t { ok, full, unfit };
+    [[nodiscard]] Enc encode(const Cell *c, std::uint32_t n, bool merge_last, std::uint32_t gw, bool &wide) {
         const std::size_t r0 = runs_.size(), b0 = bytes_.size();
         const std::uint32_t count0 = merge_last ? runs_.back().count : 0;
-        if (n <= 32) {   // a short line: push_back stays inline (resize is a call)
+        if (gw != 1) {
+            bytes_.resize(b0 + std::size_t{n} * gw);
+            std::uint8_t *b = bytes_.data() + b0;
+            std::uint32_t bad = 0, widths = 0;
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const Cell &x = c[i];
+                bad |= (static_cast<std::uint32_t>(x.cp) >> 21) | (static_cast<std::uint32_t>(x.marks) >> 9);
+                widths |= 1u << x.width;
+                const std::uint32_t w = word_of(x);
+                std::memcpy(b + 4 * static_cast<std::size_t>(i), &w, sizeof w);
+            }
+            if (bad != 0) {
+                bytes_.resize(b0);
+                return Enc::unfit;
+            }
+            wide = wide || (widths & ~2u) != 0;
+        } else if (n <= 32) {   // a short line: push_back stays inline (resize is a call)
             if (bytes_.capacity() - b0 < n) bytes_.reserve(std::max<std::size_t>(2 * bytes_.capacity(), b0 + n));
             for (std::uint32_t i = 0; i < n; ++i) bytes_.push_back(static_cast<std::uint8_t>(c[i].cp));
         } else {
@@ -703,15 +758,16 @@ private:
                 runs_.resize(r0);
                 if (merge_last) runs_.back().count = count0;
                 bytes_.resize(b0);
-                return false;
+                return Enc::full;
             }
             runs_.push_back(Run{j - i, static_cast<std::uint16_t>(p), s.link});
             i = j;
         }
-        return true;
+        return Enc::ok;
     }
     /// Store c[0, n) as line `ln`'s owned content (ln holds nothing now):
-    /// packed when every cell packs and the pen table has room, else raw.
+    /// packed (bytes, else glyph words) when every cell packs and the pen
+    /// table has room, else raw.
     void put_owned(Line &ln, const Cell *c, std::uint32_t n) {
         chunk_unref(ln.chunk);
         ln.skip = 0;
@@ -719,20 +775,25 @@ private:
         ln.packed = false;
         ln.nruns = 0;
         forget_run();
-        if (packing_ && n > 0 && std::all_of(c, c + n, packable)) {
+        bool wide = false;
+        if (packing_ && n > 0) {
+            // all_of first: the usual line is bytes, and that scan is all it costs
+            const std::uint32_t gw = std::all_of(c, c + n, packable) ? 1 : 4;
             // a full pen table gets one garbage collection (if it is mostly
             // garbage: amortised) before the line gives up and goes raw
             for (int attempt = 0; attempt < 2; ++attempt) {
                 const std::uint64_t roff = rbase_ + runs_.size(), boff = bbase_ + bytes_.size();
-                if (encode(c, n, false)) {
+                const Enc e = encode(c, n, false, gw, wide);
+                if (e == Enc::ok) {
                     ln.packed = true;
+                    ln.gw = static_cast<std::uint8_t>(gw);
                     ln.off = boff;
                     ln.roff = roff;
                     ln.nruns = static_cast<std::uint32_t>(rbase_ + runs_.size() - roff);
-                    ln.wide = false;   // all single width: rows are plain ceil(len / W)
+                    ln.wide = wide;   // all single width: rows are plain ceil(len / W); else walked
                     return;
                 }
-                if (attempt > 0 || !pens_due()) break;
+                if (e == Enc::unfit || attempt > 0 || !pens_due()) break;
                 compact_packed();
             }
         }
@@ -742,13 +803,16 @@ private:
     /// Grow a packed line in place by c[0, n): only when it is last in both
     /// arenas and the cells pack. False leaves it untouched (re-encode it).
     [[nodiscard]] bool append_packed(Line &ln, const Cell *c, std::uint32_t n) {
-        if (!packing_ || ln.off + ln.len != bbase_ + bytes_.size() || ln.roff + ln.nruns != rbase_ + runs_.size())
+        if (!packing_ || ln.off + std::uint64_t{ln.len} * ln.gw != bbase_ + bytes_.size() ||
+            ln.roff + ln.nruns != rbase_ + runs_.size())
             return false;
-        if (!std::all_of(c, c + n, packable)) return false;
+        bool wide = false;
+        if (ln.gw == 1 && !std::all_of(c, c + n, packable)) return false;   // (re-encoded whole, as words)
         forget_run();
-        if (!encode(c, n, ln.nruns > 0)) return false;
+        if (encode(c, n, ln.nruns > 0, ln.gw, wide) != Enc::ok) return false;
         ln.len += n;
         ln.nruns = static_cast<std::uint32_t>(rbase_ + runs_.size() - ln.roff);
+        ln.wide = ln.wide || wide;
         return true;
     }
     /// The raw half of extend_open: cells at the end of cells_.
@@ -777,8 +841,10 @@ private:
         if (ln.roff + ln.nruns == rbase_ + runs_.size()) runs_.resize(static_cast<std::size_t>(ln.roff - rbase_) + nr);
         else rdead_ += ln.nruns - nr;
         runs_freed_ += ln.nruns - nr;
-        if (ln.off + ln.len == bbase_ + bytes_.size()) bytes_.resize(static_cast<std::size_t>(ln.off - bbase_) + keep);
-        else bdead_ += ln.len - keep;
+        if (ln.off + std::uint64_t{ln.len} * ln.gw == bbase_ + bytes_.size())
+            bytes_.resize(static_cast<std::size_t>(ln.off - bbase_) + std::size_t{keep} * ln.gw);
+        else
+            bdead_ += std::uint64_t{ln.len - keep} * ln.gw;
         ln.nruns = nr;
         ln.len = keep;
     }
@@ -802,6 +868,7 @@ private:
         if (ln.packed) {
             cut_packed(ln, 0);
             ln.packed = false;
+            ln.gw = 1;
         } else if (!ln.chunk) {
             dead_ += ln.len;
         }
@@ -835,8 +902,8 @@ private:
             ln.nruns -= k;
             rdead_ += k;
             runs_freed_ += k;
-            ln.off += cut;
-            bdead_ += cut;
+            ln.off += std::uint64_t{cut} * ln.gw;
+            bdead_ += std::uint64_t{cut} * ln.gw;
         } else {
             ln.off += cut;
             dead_ += cut;
@@ -909,7 +976,7 @@ private:
             const Line &ln = lines_[i];
             if (!ln.packed) continue;
             nr += ln.nruns;
-            nby += ln.len;
+            nby += std::uint64_t{ln.len} * ln.gw;
             rmin = std::min(rmin, ln.roff);
             bmin = std::min(bmin, ln.off);
         }
@@ -959,7 +1026,7 @@ private:
                 runs.insert(runs.end(), r, r + ln.nruns);
             }
             const std::uint8_t *b = bytes_.data() + (ln.off - bbase_);
-            bytes.insert(bytes.end(), b, b + ln.len);
+            bytes.insert(bytes.end(), b, b + std::size_t{ln.len} * ln.gw);
             ln.roff = ro;
             ln.off = bo;
         }
