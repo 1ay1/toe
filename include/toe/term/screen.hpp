@@ -1055,6 +1055,12 @@ public:
     bool inline_image(std::string_view osc);
     // Cell metrics the graphics layer needs to size placements; set by the host.
     void set_cell_size(int w, int h) noexcept { cell_w_ = w; cell_h_ = h; }
+    // How many bytes of pixels each screen (primary, alternate) keeps for
+    // pictures before the oldest unplaced ones go (default: kitty's 320 MB).
+    void set_graphics_quota(std::size_t bytes) noexcept {
+        graphics_.set_quota(bytes);
+        alt_graphics_.set_quota(bytes);
+    }
     // Advance image animations to now_ms; bumps damage on a frame change.
     bool tick_animations(std::uint64_t now_ms) {
         if (graphics_.advance_animations(now_ms)) { touch(); return true; }
