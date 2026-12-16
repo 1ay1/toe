@@ -40,7 +40,12 @@ endif()
 include(GNUInstallDirs)
 
 # Warning flags applied to toe's own TUs (not propagated to consumers).
-set(TOE_WARNINGS -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
+# cl takes none of the GCC spellings (D8021 on -Wextra): /W4 is its -Wall -Wextra.
+if(MSVC)
+  set(TOE_WARNINGS /W4)
+else()
+  set(TOE_WARNINGS -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
+endif()
 
 # --- sanitizers --------------------------------------------------------------
 # A terminal parses bytes from an untrusted child, so out-of-bounds cell writes
