@@ -105,27 +105,50 @@ inline std::uint32_t byte_run_end(const Cell *c, std::uint32_t j, std::uint32_t 
         std::memcpy(mm, &m, 24);
         std::memcpy(mm + 24, &m, 24);
 #if defined(TOE_LOG_SSE2)
+        // (the third vector of a pair, bytes 32..47, holds no glyph byte:
+        // compared whole, unmasked)
         const auto ld = [](const void *p) { return _mm_loadu_si128(static_cast<const __m128i *>(p)); };
         const __m128i k0 = ld(kk), k1 = ld(kk + 16), k2 = ld(kk + 32);
-        const __m128i m0 = ld(mm), m1 = ld(mm + 16), m2 = ld(mm + 32);
+        const __m128i m0 = ld(mm), m1 = ld(mm + 16);
         const __m128i zero = _mm_setzero_si128();
-        for (; n - j >= 2; j += 2) {
+        const auto pair = [&](const std::uint8_t *q) {
+            return _mm_or_si128(_mm_or_si128(_mm_and_si128(_mm_xor_si128(ld(q), k0), m0),
+                                             _mm_and_si128(_mm_xor_si128(ld(q + 16), k1), m1)),
+                                _mm_xor_si128(ld(q + 32), k2));
+        };
+        // four cells a branch while they all match (a run is usually the
+        // whole line); the pairs below find where one stops
+        for (; n - j >= 4; j += 4) {
             const auto *q = reinterpret_cast<const std::uint8_t *>(c + j);
-            const __m128i v = _mm_or_si128(_mm_or_si128(_mm_and_si128(_mm_xor_si128(ld(q), k0), m0),
-                                                         _mm_and_si128(_mm_xor_si128(ld(q + 16), k1), m1)),
-                                           _mm_and_si128(_mm_xor_si128(ld(q + 32), k2), m2));
-            if (_mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) != 0xFFFF) break;
+            const __m128i p0 = pair(q);
+            if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(p0, pair(q + 48)), zero)) != 0xFFFF) {
+                // a miss in these four: if not in the first two, they go
+                // (the pair loop takes it from the second two)
+                if (_mm_movemask_epi8(_mm_cmpeq_epi8(p0, zero)) == 0xFFFF) {
+                    b[j] = static_cast<std::uint8_t>(c[j].cp);
+                    b[j + 1] = static_cast<std::uint8_t>(c[j + 1].cp);
+                    j += 2;
+                }
+                break;
+            }
+            b[j] = static_cast<std::uint8_t>(c[j].cp);
+            b[j + 1] = static_cast<std::uint8_t>(c[j + 1].cp);
+            b[j + 2] = static_cast<std::uint8_t>(c[j + 2].cp);
+            b[j + 3] = static_cast<std::uint8_t>(c[j + 3].cp);
+        }
+        for (; n - j >= 2; j += 2) {
+            if (_mm_movemask_epi8(_mm_cmpeq_epi8(pair(reinterpret_cast<const std::uint8_t *>(c + j)), zero)) != 0xFFFF) break;
             b[j] = static_cast<std::uint8_t>(c[j].cp);
             b[j + 1] = static_cast<std::uint8_t>(c[j + 1].cp);
         }
 #else
         const uint8x16_t k0 = vld1q_u8(kk), k1 = vld1q_u8(kk + 16), k2 = vld1q_u8(kk + 32);
-        const uint8x16_t m0 = vld1q_u8(mm), m1 = vld1q_u8(mm + 16), m2 = vld1q_u8(mm + 32);
+        const uint8x16_t m0 = vld1q_u8(mm), m1 = vld1q_u8(mm + 16);
         for (; n - j >= 2; j += 2) {
             const auto *q = reinterpret_cast<const std::uint8_t *>(c + j);
             const uint8x16_t v = vorrq_u8(vorrq_u8(vandq_u8(veorq_u8(vld1q_u8(q), k0), m0),
                                                    vandq_u8(veorq_u8(vld1q_u8(q + 16), k1), m1)),
-                                          vandq_u8(veorq_u8(vld1q_u8(q + 32), k2), m2));
+                                          veorq_u8(vld1q_u8(q + 32), k2));
             const uint64x2_t w = vreinterpretq_u64_u8(v);
             if ((vgetq_lane_u64(w, 0) | vgetq_lane_u64(w, 1)) != 0) break;
             b[j] = static_cast<std::uint8_t>(c[j].cp);
