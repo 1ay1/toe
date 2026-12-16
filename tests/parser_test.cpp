@@ -101,6 +101,30 @@ int main() {
     // CUP with defaults: ESC [ ; H  -> params 0;0
     check("\x1b[;H", "CSI[0;0H]", "cup default params");
 
+    // A sequence with more parameters than kept (64): the first 64 stay,
+    // the rest are read and dropped (their digits must not land in the
+    // last kept one) -- both the one-pass path and the state machine (the
+    // sequence split across two feeds).
+    {
+        std::string many = "\x1b[", want = "CSI[";
+        for (int i = 0; i < 100000; ++i) {
+            many += std::to_string(i % 100) + ";";
+            if (i < 64) want += (i ? ";" : "") + std::to_string(i % 100);
+        }
+        many += "7m";
+        want += "m]";
+        check(many, want, "params past 64 are dropped (one pass)");
+        std::string got;
+        Parser p;
+        const auto sink = [&](const Action &a) {
+            if (const auto *c = std::get_if<CsiDispatch>(&a)) got = std::to_string(c->params.size()) + ":" + std::to_string(c->params.back());
+        };
+        p.feed(std::span<const char>{many.data(), many.size() / 2}, sink);
+        p.feed(std::span<const char>{many.data() + many.size() / 2, many.size() - many.size() / 2}, sink);
+        if (got != "64:63") { std::fprintf(stderr, "FAIL params past 64 (state machine): %s\n", got.c_str()); return 1; }
+        std::printf("ok   params past 64 are dropped (state machine)\n");
+    }
+
     // Private mode set: ESC [ ? 25 h  (show cursor)
     check("\x1b[?25h", "CSI[?25h]", "private mode");
 

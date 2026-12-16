@@ -53,8 +53,8 @@ void Parser::csi_dispatch(std::uint8_t final, Sink &sink) {
     if (!params_.empty() && !param_digits_ && params_.size() <= 32) param_omit_ |= 1u << (params_.size() - 1);
     CsiDispatch d;
     d.omitted = param_omit_;
-    d.params = std::span<const int>{params_};
-    d.sub = std::span<const std::uint8_t>{param_sub_};
+    d.params = params_.span();
+    d.sub = param_sub_.span();
     d.intermediates = intermediates_;
     d.final = static_cast<char>(final);
     d.private_marker = private_marker_;
@@ -415,8 +415,8 @@ const std::uint8_t *Parser::csi_fast(const std::uint8_t *p, const std::uint8_t *
             }
             intermediates_.clear();
             CsiDispatch d;
-            d.params = std::span<const int>{params_};
-            d.sub = std::span<const std::uint8_t>{param_sub_};
+            d.params = params_.span();
+            d.sub = param_sub_.span();
             d.omitted = param_omit_;
             d.intermediates = intermediates_;
             d.final = static_cast<char>(b);

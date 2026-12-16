@@ -163,9 +163,25 @@ private:
 
     State state_{State::Ground};
 
+    // CSI parameters a sequence keeps: xterm keeps 30, DEC 16. More are
+    // read and dropped (their digits accumulate into a slot nothing reads),
+    // so a child sending a million ';' costs nothing -- it grew a vector.
+    static constexpr std::size_t kMaxParams = 64;
+    template <class T>
+    struct ParamBuf {
+        std::array<T, kMaxParams + 1> v{};   // [kMaxParams]: where params past the cap go
+        std::size_t n = 0;                   // pushed (may pass the cap)
+        void clear() noexcept { n = 0; }
+        void push_back(T x) noexcept { v[n < kMaxParams ? n : kMaxParams] = x; ++n; }
+        [[nodiscard]] T &back() noexcept { return v[n - 1 < kMaxParams ? n - 1 : kMaxParams]; }
+        [[nodiscard]] std::size_t size() const noexcept { return n < kMaxParams ? n : kMaxParams; }
+        [[nodiscard]] bool empty() const noexcept { return n == 0; }
+        [[nodiscard]] std::span<const T> span() const noexcept { return {v.data(), size()}; }
+    };
+
     // CSI accumulation
-    std::vector<int> params_{};
-    std::vector<std::uint8_t> param_sub_{}; // colon-joined flag per param
+    ParamBuf<int> params_{};
+    ParamBuf<std::uint8_t> param_sub_{};     // colon-joined flag per param
     std::uint32_t param_omit_{0};            // bit i: param i had no digits
     bool param_digits_{false};               // the current param has a digit
     bool param_started_{false};
