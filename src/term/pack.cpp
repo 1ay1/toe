@@ -430,7 +430,7 @@ bool PackAccess::load(Screen &s, Reader &rd, std::uint64_t nhist) {
         // (the last history line soft-wraps into the grid's top row: open)
         if (soft && nhist > 0) push(true);
         if (const std::uint64_t h = s.log_.rows(); h > s.max_history_) s.log_.evict_rows(h - s.max_history_);
-        s.ring_.reset_with_history(rows, cols, s.max_history_, 0, Cell{});
+        s.ring_.reset_with_history(rows, cols, s.ring_spare(), 0, Cell{});
         return load_grid(s, rd, links);
 }
 

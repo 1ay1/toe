@@ -63,6 +63,12 @@ add_executable(text_run_test text_run_test.cpp)
 target_link_libraries(text_run_test PRIVATE toe::toe)
 add_test(NAME text_run COMMAND text_run_test)
 
+# History spilled from the row ring into the line log reads back exactly as
+# history kept in the ring.
+add_executable(spill_test spill_test.cpp)
+target_link_libraries(spill_test PRIVATE toe::toe)
+add_test(NAME spill COMMAND spill_test)
+
 # Robustness: no byte stream may crash, hang or corrupt the model. Most
 # valuable under -DTOE_SANITIZE=ON, where a bad cell write becomes a failure.
 add_executable(fuzz_test fuzz_test.cpp)

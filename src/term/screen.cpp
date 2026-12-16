@@ -29,7 +29,7 @@ Screen::Screen(Extent size) : size_{size} {
     scroll_left_ = 0;
     scroll_right_ = size_.cols - 1;
     lr_margins_ = false;
-    ring_.reset(size_.rows, size_.cols, max_history_, Cell{});
+    ring_.reset(size_.rows, size_.cols, ring_spare(), Cell{});
     line_attr_.assign(static_cast<std::size_t>(std::max(size_.rows, 0)), LineAttr::normal);
     row_epoch_.assign(static_cast<std::size_t>(std::max(size_.rows, 0)), 0);
     reset_tab_stops();
@@ -51,7 +51,10 @@ void Screen::set_max_history(std::size_t lines) {
         const std::int64_t top_abs =
             static_cast<std::int64_t>(hist_rows()) - scroll_offset_;
         const std::int64_t before = static_cast<std::int64_t>(hist_rows());
-        ring_.resize_keep(size_.rows, size_.cols, max_history_, blank_cell());
+        // Ring rows past the new spare move to the log first (kept, not
+        // dropped): the cap below then takes the OLDEST history.
+        if (spill_ && ring_.scrollback() > ring_spare()) spill_history(ring_.scrollback() - ring_spare());
+        ring_.resize_keep(size_.rows, size_.cols, ring_spare(), blank_cell());
         // the log holds the OLDEST history: it gives way first
         if (hist_rows() > max_history_) log_.evict_rows(std::min<std::uint64_t>(log_.rows(), hist_rows() - max_history_));
         if (scroll_offset_ > 0) {
@@ -60,6 +63,24 @@ void Screen::set_max_history(std::size_t lines) {
                 static_cast<std::int64_t>(hist_rows()) - (top_abs - dropped), 0,
                 static_cast<std::int64_t>(hist_rows())));
         }
+        stamp_all();
+        touch();
+    }
+}
+
+void Screen::set_history_spill(bool on, std::size_t spare, bool adapt) {
+    spare = std::max<std::size_t>(spare, 1);
+    if (on == spill_ && spare == spare_ && adapt == adapt_) return;
+    spill_ = on;
+    spare_ = spare;
+    adapt_ = adapt;
+    grown_ = false;
+    recycled_ = recycled_wide_ = 0;
+    // Only the ring's capacity changes; whatever it holds stays (a spare
+    // smaller than what it holds spills the difference first).
+    if (!on_alt_) {
+        if (spill_ && ring_.scrollback() > ring_spare()) spill_history(ring_.scrollback() - ring_spare());
+        ring_.resize_keep(size_.rows, size_.cols, ring_spare(), blank_cell());
         stamp_all();
         touch();
     }
@@ -483,11 +504,13 @@ void Screen::reflow(Extent old_size, Extent new_size, std::int64_t keep_from) {
 
     // D. History lines join the log. Many ring rows: freeze the ring's arena
     //    and reference one-row lines in place (zero-copy); few: copy (the ring
-    //    keeps its arena, and no mostly-empty arena is kept alive).
+    //    keeps its arena, and no mostly-empty arena is kept alive). Spilling:
+    //    always copy -- the ring holds a few hundred rows at most, and owned
+    //    lines pack, where in-place ones would pin the arena at 24 B a cell.
     const Cell *arena = ring_.arena_data();
     const std::size_t arena_cells = ring_.cap_slots() * static_cast<std::size_t>(ocols);
     std::shared_ptr<LineLog::Frozen> frozen;
-    if (rh > 0 && (rh * 4 >= ring_.cap_slots() || freeze_always_)) {
+    if (rh > 0 && ((!spill_ && rh * 4 >= ring_.cap_slots()) || freeze_always_)) {
         frozen = std::make_shared<LineLog::Frozen>();
         frozen->data = arena;
         frozen->cap = ring_.cap_slots();
@@ -602,7 +625,7 @@ void Screen::reflow(Extent old_size, Extent new_size, std::int64_t keep_from) {
     //    -- and move the grid's overflow into the log.
     size_ = new_size;
     RowRing &out = reflow_ring_;
-    out.reset_with_history(nrows, ncols, max_history_, 0, Cell{});
+    out.reset_with_history(nrows, ncols, ring_spare(), 0, Cell{});
     std::int32_t r = 0;
     for (std::int64_t k = 0; k < pull; ++k, ++r) {
         bool soft = false;
@@ -1510,6 +1533,20 @@ void Screen::scroll_up(std::int32_t n) {
             // whole cap, so while the log still holds rows, a pushed row
             // evicts the log's oldest one; once the log is empty the ring's
             // own recycling takes over, exactly as before.
+            // A full ring with history to keep: the older half of its
+            // history moves to the log rather than being recycled (before
+            // the cap below, which then finds those rows in the log) -- or,
+            // narrow output, the ring grows to hold the whole cap. A ring
+            // that holds it recycles its own oldest row (the log is empty).
+            if (keep && spill_ && ring_.total() == ring_.cap_slots() && ring_.scrollback() > 0) {
+                if (ring_spare() < max_history_) {
+                    const std::size_t k = ring_.scrollback() - ring_spare() / 2;
+                    if (adapt_ && narrow_history(k)) grow_ring();
+                    else spill_history(k);
+                } else if (grown_) {
+                    note_recycled();
+                }
+            }
             if (keep && log_.rows() > 0 && hist_rows() >= max_history_) log_.evict_rows(1);
             ring_.scroll_up_one(keep, blank);
             if (keep) ++pushed_rows_;
@@ -1571,6 +1608,123 @@ void Screen::scroll_up(std::int32_t n) {
     for (std::int32_t row = scroll_bottom_ - n + 1; row <= scroll_bottom_; ++row) ring_.blank_view_row(row, blank);
     stamp_range(scroll_top_, scroll_bottom_);
     touch();
+}
+
+// The oldest `k` ring history rows become log lines: soft-wrapped rows join,
+// the first continues the log's open line. Each row gives the cells that
+// paint it back: a hard row up to its last cell that isn't exactly Cell{}
+// (what painting pads with -- a linked or coloured space is kept), a soft
+// row all of it. A wide lead with no spacer after it (the screen can leave
+// one in the last column) stays one cell: the log lays it out so
+// (LineLog::take_at), and a resize's re-cut gives it the spacer the grid
+// reflow would. So nothing a host reads changes: the same rows, at the same
+// absolute numbers, the same cells.
+// (Not blank(): that ignores links, and a reflow is free to drop them, a
+// spill isn't.) A soft row followed by an empty one ends its line there:
+// joined, the two would be one row.
+void Screen::spill_history(std::size_t k) {
+    k = std::min(k, ring_.scrollback());
+    if (k == 0 || on_alt_) return;
+    const std::int32_t cols = size_.cols;
+    if (log_.width() != cols) log_.set_width(cols);
+    const Cell none{};
+    const bool fill_blank = ring_.fill_is_blank();
+    std::vector<Cell> &line = spill_cells_;
+    line.clear();
+    bool cont = log_.open();   // the first row continues the log's open line
+    bool wide = false;
+    const auto emit = [&](bool open) {
+        const auto n = static_cast<std::uint32_t>(line.size());
+        if (cont) log_.extend_open(line.data(), n, open);
+        else (void)log_.push_owned(line.data(), n, open, wide);
+        cont = false;
+        wide = false;
+        line.clear();
+    };
+    // A row's content length, as above.
+    const auto cut = [&](std::size_t i, bool soft) -> std::int32_t {
+        const Cell *rowp = ring_.abs_row(i);
+        std::int32_t len = cols;
+        if (soft) {
+            // All of it, the padding a wide glyph that didn't fit left too:
+            // it lays out the same (a full row), a resize's re-cut drops it as
+            // the grid reflow would -- and whether it IS padding depends on
+            // the next row, which may still be live (and change).
+            return len;
+        }
+        if (fill_blank) len = static_cast<std::int32_t>(ring_.used_abs(i));
+        while (len > 0 && rowp[len - 1] == none) --len;
+        return len;
+    };
+    bool soft = false;
+    std::int32_t len = cut(0, ring_.wrapped_abs(0));
+    // A line can't end in an empty row: an empty row continuing a soft one
+    // keeps one cell (a Cell{}, which paints as the padding it is).
+    if (cont && len == 0) len = 1;
+    // The open line's last row may be short of the width (a wide glyph
+    // wrapped off it, at a resize): what painted there is padding, Cell{}s
+    // -- made real, so the rows appended start on a row of their own.
+    if (cont) {
+        const std::uint32_t have = log_.last_row_len();
+        if (have < static_cast<std::uint32_t>(cols)) line.assign(static_cast<std::size_t>(cols) - have, none);
+    }
+    for (std::size_t i = 0; i < k; ++i) {
+        soft = ring_.wrapped_abs(i);
+        const Cell *rowp = ring_.abs_row(i);
+        if (!soft && !cont && line.empty()) {   // a line of one row (most): straight from the ring
+            (void)log_.push_owned(rowp, static_cast<std::uint32_t>(len), false, ring_.wide_abs(i));
+        } else {
+            line.insert(line.end(), rowp, rowp + len);
+            wide = wide || ring_.wide_abs(i);
+            if (!soft) emit(false);
+        }
+        // (the next row is always there: history rows sit above the screen's)
+        std::int32_t next = cut(i + 1, ring_.wrapped_abs(i + 1));
+        if (soft && next == 0) next = 1;
+        len = next;
+    }
+    if (!line.empty() || cont) emit(true);
+    ring_.drop_oldest(k);
+}
+
+// Narrow output -- a few cells a row -- costs the ring little: a recycled
+// row clears its written prefix, a few cells, where the log pays for every
+// line it takes and every one it evicts. So when the oldest `k` history rows
+// (the batch about to spill) average at most kNarrowCells, the ring grows to
+// hold the whole cap and recycles instead -- if that fits kGrowBytes (a cap
+// of 10,000 rows 200 cells wide does). It shrinks back, spilling, once half
+// the rows it recycles over a cap's worth of output (at most 8192) are wide.
+// Storage only: what a host reads is the same either way.
+namespace {
+constexpr std::size_t kGrowBytes = std::size_t{64} << 20;
+}
+
+bool Screen::narrow_history(std::size_t k) const noexcept {
+    if (!ring_.fill_is_blank() || k == 0) return false;
+    const std::size_t cells = (static_cast<std::size_t>(size_.rows) + max_history_) * static_cast<std::size_t>(size_.cols);
+    if (cells > kGrowBytes / sizeof(Cell)) return false;
+    std::size_t sum = 0;
+    for (std::size_t i = 0; i < k; ++i) sum += ring_.used_abs(i);
+    return sum <= k * kNarrowCells;
+}
+
+void Screen::grow_ring() {
+    grown_ = true;
+    recycled_ = recycled_wide_ = 0;
+    ring_.resize_keep(size_.rows, size_.cols, ring_spare(), ring_.fill_cell());
+}
+
+void Screen::note_recycled() {
+    ++recycled_;
+    if (ring_.used_abs(0) >= kWideCells) ++recycled_wide_;   // the row about to be recycled
+    const auto window = static_cast<std::uint32_t>(std::clamp<std::size_t>(max_history_, 256, 8192));
+    if (recycled_ < window) return;
+    if (recycled_wide_ * 2 >= recycled_) {
+        grown_ = false;
+        spill_history(ring_.scrollback() - std::min(ring_.scrollback(), ring_spare() / 2));
+        ring_.resize_keep(size_.rows, size_.cols, ring_spare(), ring_.fill_cell());
+    }
+    recycled_ = recycled_wide_ = 0;
 }
 
 // Scroll the region down by n rows (reverse index / SD); blanks the top.
@@ -2490,18 +2644,24 @@ void Screen::leave_alt_screen() {
     // in alt_ring_ so its allocation is reused next time.
     std::swap(ring_, alt_ring_);
     std::swap(graphics_, alt_graphics_);
+    // The primary is back: from here on its history (the log's rows too)
+    // counts -- a reflow below reads hist_rows(), which hides the log on alt.
+    on_alt_ = false;
     // If the window was resized while on the alt screen, the restored primary
     // ring is at the OLD dims; reflow/reconcile it to the current size.
     if (ring_.rows() != size_.rows || ring_.cols() != size_.cols) {
         const Extent cur = size_;
         const Extent old{ring_.cols(), ring_.rows()};
         size_ = old;              // reflow() reads size_ as the OLD size
+        // The cursor is the alt screen's, at the new size: reflow reads it as
+        // a row of the old grid, and a row past it is no row at all.
+        cursor_.row = Row{std::clamp(cursor_.row.get(), 0, std::max(old.rows - 1, 0))};
+        cursor_.col = Col{std::clamp(cursor_.col.get(), 0, std::max(old.cols - 1, 0))};
         const auto hist0 = static_cast<std::int64_t>(log_.rows()) + static_cast<std::int64_t>(ring_.scrollback());
         reflow(old, cur);
         size_ = cur;
         reflow_pictures(hist0);
     }
-    on_alt_ = false;
     clamp_cursor();
     stamp_all();
     touch();
@@ -2666,9 +2826,10 @@ void Screen::erase_in_display(int mode, bool selective) {
         break;
     case 3: // xterm "erase saved lines": the scrollback only; the screen stays
         // (`clear` sends ED 2 then ED 3). On the alternate screen the saved
-        // lines are the primary's, which live in the log.
+        // lines are the primary's: the log's and those in its (parked) ring.
         if (selective) break;
         if (!on_alt_) ring_.reset_scrollback();
+        else alt_ring_.reset_scrollback();
         log_.clear();
         scroll_offset_ = 0;
         if (!on_alt_) graphics_.clear_history(cell_w_, cell_h_);

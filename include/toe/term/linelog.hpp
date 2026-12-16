@@ -46,6 +46,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -67,11 +68,13 @@ public:
     using FrozenPtr = std::shared_ptr<const Frozen>;
 
     /// The take of the row starting at `at` of a `len`-cell line at width
-    /// `w`: w cells, one fewer if that would split a double-width glyph.
+    /// `w`: w cells, one fewer if that would split a double-width glyph (a
+    /// lead and its spacer). A lead with no spacer after it -- a grid row's
+    /// last cell, as the screen left it -- is one cell, and fits.
     template <class At>
     static std::uint32_t take_at(At cell, std::uint32_t len, std::uint32_t at, std::int32_t w) noexcept {
         std::uint32_t take = std::min<std::uint32_t>(static_cast<std::uint32_t>(std::max(w, 1)), len - at);
-        if (take > 1 && cell(at + take - 1).width == 2) --take;
+        if (take > 1 && at + take < len && cell(at + take - 1).width == 2 && cell(at + take).width == 0) --take;
         if (take == 0) take = std::min<std::uint32_t>(1u, len - at);
         return take;
     }
@@ -118,7 +121,7 @@ public:
     /// row-major from slot `slot` (wrapping at the arena's end).
     std::uint64_t push_inplace(const FrozenPtr &f, std::size_t slot, std::uint32_t len, bool open, bool wide = true) {
         Line ln;
-        ln.chunk = f;
+        ln.chunk = chunk_ref(f);
         ln.off = slot;
         ln.len = len;
         ln.wide = wide;
@@ -176,6 +179,8 @@ public:
     void clear() {
         first_id_ += lines_.size();
         lines_.clear();
+        chunks_.clear();
+        free_chunks_.clear();
         start_.clear();
         cells_.clear();
         base_ = 0;
@@ -281,6 +286,18 @@ public:
 
     // ── edits a resize makes (all at the current width) ─────────────────────
 
+    /// Cells in the last row of the last line, at the current width (0: no
+    /// line, or an empty one). Short of the width when a wide glyph wrapped
+    /// off its end: what extends the line must pad it first, or the new
+    /// cells would fill that gap.
+    [[nodiscard]] std::uint32_t last_row_len() const noexcept {
+        if (lines_.size() <= front_ || w_ <= 0) return 0;
+        const std::size_t li = lines_.size() - 1;
+        const Line &ln = lines_[li];
+        if (ln.len == 0) return 0;
+        if (!ln.wide) return ln.len - (ln.len - 1) / static_cast<std::uint32_t>(w_) * static_cast<std::uint32_t>(w_);
+        return row_span(li, rows_of(ln, w_) - 1).second;
+    }
     /// Drop the oldest `n` visible rows (the scrollback cap). O(1) amortised.
     void evict_rows(std::uint64_t n) {
         while (n > 0 && front_ < lines_.size()) {
@@ -288,12 +305,28 @@ public:
             const std::uint64_t left = end - start_[front_] - head_rows_;
             if (n < left) { head_rows_ += static_cast<std::uint32_t>(n); break; }
             n -= left;
-            release(lines_[front_]);
+            Line &ln = lines_[front_];
+            if (ln.packed && ln.roff + ln.nruns != rbase_ + runs_.size() && ln.off + ln.len != bbase_ + bytes_.size()) {
+                // the usual line at the cap: packed, with lines after it in
+                // both arenas -- its runs and bytes just become dead (as
+                // release would, minus the calls)
+                rdead_ += ln.nruns;
+                runs_freed_ += ln.nruns;
+                bdead_ += ln.len;
+                if (hint_roff_ == ln.roff) forget_run();
+                ln.packed = false;
+                ln.nruns = 0;
+                ln.skip = 0;
+                ln.off = base_ + cells_.size();
+                ln.len = 0;
+            } else {
+                release(ln);
+            }
             ++front_;
             head_rows_ = 0;
         }
         if (front_ == lines_.size()) open_ = false;
-        compact();
+        if (compact_due()) compact();
         ++seq_;
     }
 
@@ -352,19 +385,25 @@ public:
             }
             edits_.clear();
             const auto cellf = [&](std::uint32_t i) -> Cell { return cell(ln, i); };
-            std::uint32_t at = 0, shift = 0, last_at = 0;
+            std::uint32_t at = 0, last_at = 0;
+            std::int64_t shift = 0;   // cells the edits so far took out (negative: put in)
             do {
                 const std::uint32_t take = take_at(cellf, ln.len, at, w_);
-                map.emplace_back(id, at - shift);
+                map.emplace_back(id, static_cast<std::uint32_t>(static_cast<std::int64_t>(at) - shift));
                 last_at = at;
                 const std::uint32_t end = at + take;
                 if (end < ln.len && take == w && cell(ln, end - 1).blank() && cell(ln, end).width == 2) {
                     if (end >= 2 && cell(ln, end - 2).width == 2) {
-                        edits_.push_back({end - 1, true});
+                        edits_.push_back({end - 1, Edit::spacer});
                     } else {
-                        edits_.push_back({end - 1, false});
+                        edits_.push_back({end - 1, Edit::drop});
                         ++shift;
                     }
+                } else if (end < ln.len && take == w && cell(ln, end - 1).width == 2) {
+                    // a lead in a soft row's last column (no spacer: a
+                    // spilled grid row): the reference gave it one
+                    edits_.push_back({end, Edit::insert});
+                    --shift;
                 }
                 at = end;
             } while (at < ln.len);
@@ -391,13 +430,15 @@ public:
             std::size_t e = 0;
             for (std::uint32_t i = 0; i < t; ++i) {
                 if (e < edits_.size() && edits_[e].at == i) {
-                    if (edits_[e].spacer) {
+                    const Edit::Kind k = edits_[e].kind;
+                    ++e;
+                    if (k != Edit::drop) {
                         Cell sp{};
                         sp.pen = cell(ln, i - 1).pen;
                         sp.width = 0;
                         next.push_back(sp);
                     }
-                    ++e;
+                    if (k == Edit::insert) next.push_back(cell(ln, i));
                     continue;
                 }
                 next.push_back(cell(ln, i));
@@ -422,7 +463,10 @@ public:
 
 private:
     struct Line {
-        FrozenPtr chunk;          // null: owned (cells_[off - base_], or packed: bytes_[off - bbase_])
+        // 0: owned (cells_[off - base_], or packed: bytes_[off - bbase_]);
+        // else 1 + its frozen arena's index in chunks_. (An index, so a Line
+        // is trivially copyable: the cap's erase of the front is a memmove.)
+        std::uint32_t chunk = 0;
         std::uint64_t off = 0;    // owned: virtual offset; in place: slot of the first row
         std::uint64_t roff = 0;   // packed: virtual offset of its first run in runs_
         std::uint32_t len = 0;
@@ -431,6 +475,7 @@ private:
         bool wide = true;         // may hold a width-2 glyph: rows are walked
         bool packed = false;      // owned as a byte a cell plus style runs
     };
+    static_assert(std::is_trivially_copyable_v<Line>);
     /// `count` cells of one style: the pen (an index into the palette pens_:
     /// a Pen is 16 bytes and a line has few, the scrollback few distinct
     /// ones) and the link. Eight bytes a run.
@@ -447,13 +492,15 @@ private:
             return static_cast<std::size_t>((a[0] * 0x9E3779B97F4A7C15ull) ^ (a[1] + (a[0] >> 29)));
         }
     };
-    struct Edit { std::uint32_t at; bool spacer; };
+    // recut: at cell `at`, drop it, put a spacer in its place, or put one
+    // before it
+    struct Edit { std::uint32_t at; enum Kind : std::uint8_t { drop, spacer, insert } kind; };
     std::vector<Edit> edits_;
 
     [[nodiscard]] Cell cell(const Line &ln, std::uint32_t i) const noexcept {
         if (ln.packed) return packed_cell(ln, find_run(ln, i).first, i);
         if (!ln.chunk) return cells_[static_cast<std::size_t>(ln.off - base_) + i];
-        const Frozen &f = *ln.chunk;
+        const Frozen &f = frozen(ln);
         const std::uint64_t q = ln.skip + static_cast<std::uint64_t>(i);
         const std::size_t cols = static_cast<std::size_t>(f.cols);
         std::size_t slot = static_cast<std::size_t>(ln.off) + static_cast<std::size_t>(q / cols);
@@ -493,7 +540,7 @@ private:
             return scratch.data();
         }
         if (!ln.chunk) return cells_.data() + (ln.off - base_) + at;
-        const Frozen &f = *ln.chunk;
+        const Frozen &f = frozen(ln);
         const std::size_t cols = static_cast<std::size_t>(f.cols);
         const std::uint64_t q = ln.skip + static_cast<std::uint64_t>(at);
         if (q % cols + n <= cols) {
@@ -531,7 +578,7 @@ private:
             std::memcpy(dst, cells_.data() + (ln.off - base_) + at, static_cast<std::size_t>(n) * sizeof(Cell));
             return;
         }
-        const Frozen &f = *ln.chunk;
+        const Frozen &f = frozen(ln);
         const std::size_t cols = static_cast<std::size_t>(f.cols);
         std::uint64_t q = ln.skip + static_cast<std::uint64_t>(at);
         while (n > 0) {
@@ -583,7 +630,10 @@ private:
 
     std::uint64_t push_line(Line ln, bool open) {
         start_.push_back(total_);
-        total_ += w_ > 0 ? rows_of(ln, w_) : 1;
+        // (a line without wide glyphs -- every packed one -- is plain arithmetic)
+        total_ += w_ <= 0 || ln.len == 0 ? 1
+                  : ln.wide ? rows_of(ln, w_)
+                            : (ln.len + static_cast<std::uint32_t>(w_) - 1) / static_cast<std::uint32_t>(w_);
         lines_.push_back(std::move(ln));
         open_ = open;
         ++seq_;
@@ -614,29 +664,44 @@ private:
     [[nodiscard]] bool encode(const Cell *c, std::uint32_t n, bool merge_last) {
         const std::size_t r0 = runs_.size(), b0 = bytes_.size();
         const std::uint32_t count0 = merge_last ? runs_.back().count : 0;
-        bytes_.resize(b0 + n);
-        std::uint8_t *b = bytes_.data() + b0;
-        for (std::uint32_t i = 0; i < n; ++i) {
-            b[i] = static_cast<std::uint8_t>(c[i].cp);
-            if ((merge_last || runs_.size() > r0) && runs_.back().link == c[i].link && pens_[runs_.back().pen] == c[i].pen) {
-                ++runs_.back().count;
-                continue;
-            }
-            const std::int32_t p = pen_index(c[i].pen);
+        if (n <= 32) {   // a short line: push_back stays inline (resize is a call)
+            if (bytes_.capacity() - b0 < n) bytes_.reserve(std::max<std::size_t>(2 * bytes_.capacity(), b0 + n));
+            for (std::uint32_t i = 0; i < n; ++i) bytes_.push_back(static_cast<std::uint8_t>(c[i].cp));
+        } else {
+            bytes_.resize(b0 + n);
+            std::uint8_t *b = bytes_.data() + b0;
+            for (std::uint32_t i = 0; i < n; ++i) b[i] = static_cast<std::uint8_t>(c[i].cp);
+        }
+        // Run by run: a run's cells compare (word-wide) against its first,
+        // and only the first is looked up in the pen table.
+        std::uint32_t i = 0;
+        if (merge_last) {
+            Run &last = runs_.back();
+            const Pen lp = pens_[last.pen];
+            while (i < n && c[i].link == last.link && c[i].pen == lp) ++i;
+            last.count += i;
+        }
+        while (i < n) {
+            const Cell &s = c[i];
+            std::uint32_t j = i + 1;
+            while (j < n && c[j].link == s.link && c[j].pen == s.pen) ++j;
+            const std::int32_t p = last_pen_ < pens_.size() && pens_[last_pen_] == s.pen ? static_cast<std::int32_t>(last_pen_)
+                                                                                         : pen_index(s.pen);
             if (p < 0) {
                 runs_.resize(r0);
                 if (merge_last) runs_.back().count = count0;
                 bytes_.resize(b0);
                 return false;
             }
-            runs_.push_back(Run{1, static_cast<std::uint16_t>(p), c[i].link});
+            runs_.push_back(Run{j - i, static_cast<std::uint16_t>(p), s.link});
+            i = j;
         }
         return true;
     }
     /// Store c[0, n) as line `ln`'s owned content (ln holds nothing now):
     /// packed when every cell packs and the pen table has room, else raw.
     void put_owned(Line &ln, const Cell *c, std::uint32_t n) {
-        ln.chunk.reset();
+        chunk_unref(ln.chunk);
         ln.skip = 0;
         ln.len = n;
         ln.packed = false;
@@ -727,7 +792,7 @@ private:
         } else if (!ln.chunk) {
             dead_ += ln.len;
         }
-        ln.chunk.reset();
+        chunk_unref(ln.chunk);
         ln.skip = 0;
         ln.off = base_ + cells_.size();   // a raw, empty line: nothing to read anywhere
         ln.len = 0;   // counted once; a released line holds nothing
@@ -769,6 +834,11 @@ private:
         ++seq_;
     }
     /// Reclaim dead space once it is half the arena: O(1) amortised.
+    /// (compact_due: whether any of it is due, cheap enough for every row)
+    [[nodiscard]] bool compact_due() const noexcept {
+        return (front_ > 0 && front_ * 2 >= lines_.size()) || dead_ * 2 >= cells_.size() + 1 ||
+               rdead_ * 2 >= runs_.size() + 1 || bdead_ * 2 >= bytes_.size() + 1 || pens_.size() >= kMaxPens / 2;
+    }
     void compact() {
         if (front_ > 0 && front_ * 2 >= lines_.size()) {
             lines_.erase(lines_.begin(), lines_.begin() + static_cast<std::ptrdiff_t>(front_));
@@ -776,7 +846,9 @@ private:
             first_id_ += front_;
             front_ = 0;
         }
-        for (std::size_t i = 0; i < front_; ++i) lines_[i].len = 0;   // dead: nothing to read
+        // (lines_[0, front_) are released -- evict_rows did it -- so they
+        // hold nothing: no pass over them here, once per evicted row, that
+        // was O(history) a line of output at the cap)
         compact_packed();
         if (dead_ * 2 < cells_.size() + 1) return;
         // Only LIVE lines [front_, end) own cells: an evicted line awaiting
@@ -814,29 +886,63 @@ private:
     /// the live runs alone (and the pass runs for that alone when due).
     void compact_packed() {
         const bool runs_due = rdead_ * 2 >= runs_.size() + 1 || bdead_ * 2 >= bytes_.size() + 1;
-        if (!runs_due && !pens_due()) return;
-        for (std::size_t i = 0; i < front_; ++i) { lines_[i].packed = false; lines_[i].nruns = 0; }
+        bool repen = pens_due();
+        if (!runs_due && !repen) return;
+        // (lines_[0, front_) are released: packed false, no runs)
+        std::uint64_t nr = 0, nby = 0;
+        std::uint64_t rmin = rbase_ + runs_.size(), bmin = bbase_ + bytes_.size();
+        for (std::size_t i = front_; i < lines_.size(); ++i) {
+            const Line &ln = lines_[i];
+            if (!ln.packed) continue;
+            nr += ln.nruns;
+            nby += ln.len;
+            rmin = std::min(rmin, ln.roff);
+            bmin = std::min(bmin, ln.off);
+        }
+        // A history at its cap is a FIFO: what died is the front of both
+        // arenas, what lives the rest. Then the dead prefix just goes -- the
+        // offsets are virtual, so no line moves -- one memmove, no pass.
+        const std::size_t rcut = static_cast<std::size_t>(rmin - rbase_), bcut = static_cast<std::size_t>(bmin - bbase_);
+        if (!repen && runs_.size() - rcut == nr && bytes_.size() - bcut == nby) {
+            runs_.erase(runs_.begin(), runs_.begin() + static_cast<std::ptrdiff_t>(rcut));
+            bytes_.erase(bytes_.begin(), bytes_.begin() + static_cast<std::ptrdiff_t>(bcut));
+            rbase_ += rcut;
+            bbase_ += bcut;
+            rdead_ = bdead_ = 0;
+            forget_run();
+            if (pens_.size() <= nr + 64) return;
+            repen = true;   // most of the pen table is garbage: on to the rebuild
+        }
         std::vector<Run> runs;
         std::vector<std::uint8_t> bytes;
-        std::uint64_t nr = 0, nby = 0;
-        for (std::size_t i = front_; i < lines_.size(); ++i)
-            if (lines_[i].packed) { nr += lines_[i].nruns; nby += lines_[i].len; }
         runs.reserve(static_cast<std::size_t>(nr));
         bytes.reserve(static_cast<std::size_t>(nby));
-        std::vector<Pen> old_pens = std::move(pens_);
-        pens_.clear();
-        pen_ix_.clear();
-        last_pen_ = 0;
+        // The pen table is rebuilt when due, or when much of it is garbage
+        // (more pens than live runs: O(live runs), paid for by the pens
+        // added since); otherwise the runs keep their pen numbers and move
+        // as they are -- the usual case, a handful of pens.
+        repen = repen || pens_.size() > nr + 64;
+        std::vector<Pen> old_pens;
+        if (repen) {
+            old_pens = std::move(pens_);
+            pens_.clear();
+            pen_ix_.clear();
+            last_pen_ = 0;
+        }
         const std::uint64_t nrb = rbase_ + runs_.size(), nbb = bbase_ + bytes_.size();   // offsets stay unique
         for (std::size_t i = front_; i < lines_.size(); ++i) {
             Line &ln = lines_[i];
             if (!ln.packed) continue;
             const Run *r = runs_.data() + (ln.roff - rbase_);
             const std::uint64_t ro = nrb + runs.size(), bo = nbb + bytes.size();
-            for (std::uint32_t k = 0; k < ln.nruns; ++k) {
-                // (never full: at most the pens the old table already held)
-                const std::int32_t p = pen_index(old_pens[r[k].pen]);
-                runs.push_back(Run{r[k].count, static_cast<std::uint16_t>(p), r[k].link});
+            if (repen) {
+                for (std::uint32_t k = 0; k < ln.nruns; ++k) {
+                    // (never full: at most the pens the old table already held)
+                    const std::int32_t p = pen_index(old_pens[r[k].pen]);
+                    runs.push_back(Run{r[k].count, static_cast<std::uint16_t>(p), r[k].link});
+                }
+            } else {
+                runs.insert(runs.end(), r, r + ln.nruns);
             }
             const std::uint8_t *b = bytes_.data() + (ln.off - bbase_);
             bytes.insert(bytes.end(), b, b + ln.len);
@@ -848,14 +954,40 @@ private:
         rbase_ = nrb;
         bbase_ = nbb;
         rdead_ = bdead_ = 0;
-        live_pens_ = pens_.size();
-        live_runs_ = runs_.size();
-        runs_freed_ = 0;
+        if (repen) {
+            live_pens_ = pens_.size();
+            live_runs_ = runs_.size();
+            runs_freed_ = 0;
+        }
         forget_run();
     }
     void dirty() { ++seq_; if (w_ > 0) set_width(w_); }
 
     std::vector<Line> lines_;
+    // The frozen arenas in-place lines read, each with the count of lines
+    // on it (a slot whose count drops to 0 lets its arena go, and is reused).
+    struct ChunkRef {
+        FrozenPtr p;
+        std::uint32_t refs = 0;
+    };
+    std::vector<ChunkRef> chunks_;
+    std::vector<std::uint32_t> free_chunks_;
+    [[nodiscard]] std::uint32_t chunk_ref(const FrozenPtr &f) {
+        for (std::size_t i = 0; i < chunks_.size(); ++i)
+            if (chunks_[i].refs > 0 && chunks_[i].p == f) { ++chunks_[i].refs; return static_cast<std::uint32_t>(i) + 1; }
+        std::uint32_t i;
+        if (!free_chunks_.empty()) { i = free_chunks_.back(); free_chunks_.pop_back(); }
+        else { i = static_cast<std::uint32_t>(chunks_.size()); chunks_.emplace_back(); }
+        chunks_[i] = ChunkRef{f, 1};
+        return i + 1;
+    }
+    void chunk_unref(std::uint32_t &c) noexcept {
+        if (c == 0) return;
+        ChunkRef &r = chunks_[c - 1];
+        if (--r.refs == 0) { r.p.reset(); free_chunks_.push_back(c - 1); }
+        c = 0;
+    }
+    [[nodiscard]] const Frozen &frozen(const Line &ln) const noexcept { return *chunks_[ln.chunk - 1].p; }
     std::vector<std::uint64_t> start_;   // per line: first row (absolute since the last set_width)
     std::size_t front_ = 0;              // lines_[0, front_) evicted, awaiting compaction
     std::uint32_t head_rows_ = 0;        // rows of lines_[front_] evicted at this width

@@ -476,6 +476,21 @@ public:
         count_ = static_cast<std::size_t>(rows_);
     }
 
+    // Forget the oldest `k` scrollback rows: they live elsewhere now (the
+    // screen moved them into its line log). Their slots come back at the
+    // tail, written: high_water_ (a SLOT bound, meaningful only while the
+    // ring fills from slot 0 in order) can no longer vouch for any slot, so
+    // each is blanked as scroll_up_one claims it -- its used_ prefix only.
+    void drop_oldest(std::size_t k) noexcept {
+        k = std::min(k, scrollback());
+        if (k == 0) return;
+        ++history_seq_;
+        head_ += k;
+        if (head_ >= cap_slots_) head_ -= cap_slots_;
+        count_ -= k;
+        high_water_ = cap_slots_;
+    }
+
     // RIS: drop the scrollback AND guarantee no stale cell can resurface. The
     // plain clear_scrollback only moves pointers, leaving old (possibly BCE-
     // coloured) cells physically in slots that a later scroll will recycle. Two
@@ -512,13 +527,20 @@ public:
         // A single allocation instead of one std::vector per row (the height-
         // only resize used to churn ~old_total heap allocs). Reused across calls.
         const std::size_t ncols = static_cast<std::size_t>(new_cols);
+        // Each row's written prefix carries over when the fill does: past it
+        // every cell is the old fill, which is the new one (else: assume full).
+        const bool same_fill = fill_ == blank;
         keep_scratch_.assign(old_total * ncols, blank);
         keep_wrapped_.assign(old_total, false);
+        keep_used_.assign(old_total, ncols);
+        keep_wide_.assign(old_total, 1);
         for (std::size_t i = 0; i < old_total; ++i) {
             Cell *dst = keep_scratch_.data() + i * ncols;
             const Cell *src = abs_row(i);
             for (std::int32_t c = 0; c < copy_cols; ++c) dst[static_cast<std::size_t>(c)] = src[c];
             keep_wrapped_[i] = wrapped_abs(i);
+            if (same_fill) keep_used_[i] = std::min(used_abs(i), ncols);
+            keep_wide_[i] = wide_[slot_of(i)];
         }
         // Reallocate the arena for the new geometry.
         rows_ = new_rows;
@@ -551,12 +573,15 @@ public:
             const Cell *src = keep_scratch_.data() + (drop + i) * ncols;
             std::memcpy(dst, src, static_cast<std::size_t>(cols_) * sizeof(Cell));
             set_wrapped_abs(i, keep_wrapped_[drop + i]);
-            used_[slot_of(i)] = static_cast<std::size_t>(cols_); // restored: assume full
+            used_[slot_of(i)] = keep_used_[drop + i];
+            wide_[slot_of(i)] = keep_wide_[drop + i];
         }
         high_water_ = kept;
     }
 
     [[nodiscard]] const Cell &blank_cell() const noexcept { return blank_; }
+    /// What unwritten cells hold (resize_keep with it keeps each row's used).
+    [[nodiscard]] const Cell &fill_cell() const noexcept { return fill_; }
 
 private:
     [[nodiscard]] std::size_t view_base_slot() const noexcept { return slot_of(view_base()); }
@@ -687,6 +712,8 @@ private:
     // Reusable flat snapshot for resize_keep (one alloc, not one per row).
     std::vector<Cell> keep_scratch_{};
     std::vector<bool> keep_wrapped_{};
+    std::vector<std::size_t> keep_used_{};
+    std::vector<std::uint8_t> keep_wide_{};
 };
 
 } // namespace toe::term

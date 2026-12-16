@@ -144,7 +144,7 @@ static void dump_screen(term::Screen &s, const char *tag) {
 }
 
 namespace {
-struct Opts { bool steps = false, dumping = false, freeze = false; std::uint64_t dump_seed = 0; int dump_step = 0; };
+struct Opts { bool steps = false, dumping = false, freeze = false, spill = true; std::uint64_t dump_seed = 0; int dump_step = 0; };
 
 /// Every case once; returns the digest (or exits early when dumping).
 std::uint64_t run(const Opts &o, std::uint64_t &cases, std::uint64_t &resizes) {
@@ -164,6 +164,7 @@ std::uint64_t run(const Opts &o, std::uint64_t &cases, std::uint64_t &resizes) {
         term::Screen s(Extent{c0, r0});
 #ifndef TOE_ORACLE_REF
         s.set_freeze_always(o.freeze);
+        s.set_history_spill(o.spill);
 #endif
         // scrollback: unlimited-ish, small (so the cap evicts), or none
         const int cp = cap(rng);
@@ -210,6 +211,7 @@ int main(int argc, char **argv) {
     o.dump_seed = o.dumping ? std::strtoull(argv[2], nullptr, 10) : 0;
     o.dump_step = o.dumping ? std::atoi(argv[3]) : 0;
     o.freeze = std::getenv("TOE_ORACLE_FREEZE") != nullptr;   // for --steps / --dump
+    o.spill = std::getenv("TOE_ORACLE_NOSPILL") == nullptr;
     std::uint64_t cases = 0, resizes = 0;
     const std::uint64_t h = run(o, cases, resizes);
     if (o.steps) return 0;
@@ -222,11 +224,17 @@ int main(int argc, char **argv) {
     Opts fz = o;
     fz.freeze = true;
     const std::uint64_t h2 = run(fz, c2, r2);
-    if (h != kGolden || h2 != kGolden) {
-        std::printf("FAIL reflow output changed (golden 0x%016llx; zero-copy every resize: 0x%016llx). Intended? Re-record with --print.\n",
-                    static_cast<unsigned long long>(kGolden), static_cast<unsigned long long>(h2));
+    // ...and with all the history in the row ring (none spilled to the log)
+    Opts ns = o;
+    ns.spill = false;
+    const std::uint64_t h3 = run(ns, c2, r2);
+    if (h != kGolden || h2 != kGolden || h3 != kGolden) {
+        std::printf("FAIL reflow output changed (golden 0x%016llx; zero-copy every resize: 0x%016llx; no spill: 0x%016llx). "
+                    "Intended? Re-record with --print.\n",
+                    static_cast<unsigned long long>(kGolden), static_cast<unsigned long long>(h2),
+                    static_cast<unsigned long long>(h3));
         return 1;
     }
-    std::printf("ok   every resize is bit-identical to the reference (copied and zero-copy history)\n");
+    std::printf("ok   every resize is bit-identical to the reference (copied, zero-copy and unspilled history)\n");
     return 0;
 }

@@ -72,6 +72,20 @@ public:
     /// resize, not only when much of the ring is history, so the in-place
     /// path is exercised by every case.
     void set_freeze_always(bool on) noexcept { freeze_always_ = on; }
+    /// History beyond a small spare of rows leaves the row ring for the line
+    /// log as it scrolls off (packed there, ~1 byte a cell), so the ring --
+    /// what every new line is written into -- stays small enough to be
+    /// cached. On by default; tests turn it off (before any output) to check
+    /// that it changes nothing a host can see. `adapt`: narrow output (a
+    /// few cells a row: `yes`, counters) is cheaper kept in a ring sized for
+    /// the whole cap -- each recycled row clears a few cells, where the log
+    /// pays per line -- so the ring grows for it, and shrinks back (spilling)
+    /// once the rows it recycles are mostly wide.
+    void set_history_spill(bool on, std::size_t spare = kHistorySpare, bool adapt = true);
+    static constexpr std::size_t kHistorySpare = 256;
+    /// History rows the row ring holds before spilling (the rest is the
+    /// log's): the spare, or the whole cap while grown for narrow output.
+    [[nodiscard]] std::size_t ring_history_capacity() const noexcept { return ring_spare(); }
     /// Bring history rows down into spare screen rows on a resize (see
     /// Config::pull_history_on_resize). Off for a pty that repaints the viewport.
     void set_pull_history_on_resize(bool on) noexcept { pull_history_ = on; }
@@ -1162,6 +1176,27 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint32_t>> log_map_{};
     std::vector<std::uint64_t> hist_ids_{};
     bool freeze_always_ = false;   // tests: zero-copy on every resize (see set_freeze_always)
+    bool spill_ = true;            // see set_history_spill
+    std::size_t spare_ = kHistorySpare;
+    bool adapt_ = true;            // the ring grows for narrow output (see set_history_spill)
+    bool grown_ = false;           // ... and has: it holds the whole cap
+    std::uint32_t recycled_ = 0, recycled_wide_ = 0;   // grown: rows recycled, and how many were wide
+    static constexpr std::size_t kNarrowCells = 8;     // a spill batch this narrow a row (mean) grows the ring
+    static constexpr std::size_t kWideCells = 32;      // a recycled row this wide counts toward shrinking it
+    std::vector<Cell> spill_cells_{};   // the line being spilled (reused)
+    // Ring history rows kept before they spill into the log.
+    [[nodiscard]] std::size_t ring_spare() const noexcept {
+        return spill_ && !grown_ ? std::min(spare_, max_history_) : max_history_;
+    }
+    // Move the oldest `k` ring history rows into the log, as the lines a
+    // reflow would make of them -- painted at this width they read back the
+    // cells the ring held.
+    void spill_history(std::size_t k);
+    // The full ring's history about to spill (`k` rows) or be recycled:
+    // grow or shrink the ring as the output's width says (adapt_).
+    [[nodiscard]] bool narrow_history(std::size_t k) const noexcept;
+    void grow_ring();
+    void note_recycled();
     bool pull_history_ = true;     // see set_pull_history_on_resize
 
     // Soft-wrap flag helpers for the live grid (indexed by visible row). These
