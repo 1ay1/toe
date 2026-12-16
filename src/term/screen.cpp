@@ -154,10 +154,11 @@ std::span<const Cell> Screen::row(Row r) const {
 const Screen::LogRowCache &Screen::log_row(std::int64_t abs) const noexcept {
     const std::size_t slots = static_cast<std::size_t>(std::max(size_.rows, 1)) * 2 + 2;
     if (log_cache_.size() != slots) log_cache_.assign(slots, LogRowCache{});
-    LogRowCache &e = log_cache_[static_cast<std::size_t>(abs) % slots];
-    if (e.abs != abs || e.seq != log_.seq() || e.cols != size_.cols) {
-        e.abs = abs;
-        e.seq = log_.seq();
+    const std::uint64_t row = log_.row_base() + static_cast<std::uint64_t>(abs);
+    LogRowCache &e = log_cache_[static_cast<std::size_t>(row % slots)];
+    if (e.row != row || e.seq != log_.edit_seq() || e.cols != size_.cols) {
+        e.row = row;
+        e.seq = log_.edit_seq();
         e.cols = size_.cols;
         e.cells.resize(static_cast<std::size_t>(size_.cols));
         (void)log_.paint(static_cast<std::uint64_t>(abs), e.cells.data(), size_.cols, e.soft);

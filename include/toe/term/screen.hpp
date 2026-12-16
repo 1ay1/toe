@@ -1122,9 +1122,11 @@ private:
     [[nodiscard]] std::size_t log_rows() const noexcept { return on_alt_ ? 0 : static_cast<std::size_t>(log_.rows()); }
     [[nodiscard]] std::size_t hist_rows() const noexcept { return log_rows() + ring_.scrollback(); }
     // One history row painted from the log, for pointer-returning reads.
-    // Slot = abs mod (2 x rows): any screenful of consecutive rows (and its
+    // Slot = row mod (2 x rows): any screenful of consecutive rows (and its
     // neighbours) is resident at once, so spans a renderer holds stay valid.
-    struct LogRowCache { std::int64_t abs = -1; std::uint64_t seq = 0; std::int32_t cols = 0; bool soft = false; std::vector<Cell> cells; };
+    // Keyed by the log's stable row number (row_base() + abs) and edit_seq():
+    // a flood pushing and evicting history leaves a painted row good.
+    struct LogRowCache { std::uint64_t row = ~std::uint64_t{0}; std::uint64_t seq = 0; std::int32_t cols = 0; bool soft = false; std::vector<Cell> cells; };
     mutable std::vector<LogRowCache> log_cache_{};
     [[nodiscard]] const LogRowCache &log_row(std::int64_t abs) const noexcept;
 

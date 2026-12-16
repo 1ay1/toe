@@ -201,6 +201,7 @@ public:
         total_ = 0;
         w_ = 0;
         ++seq_;
+        ++edit_seq_;
     }
 
     // ── the row view ────────────────────────────────────────────────────────
@@ -218,6 +219,7 @@ public:
         for (std::size_t i = 0; i < front_; ++i) start_[i] = 0;
         total_ = acc;
         ++seq_;
+        ++edit_seq_;
     }
     [[nodiscard]] std::int32_t width() const noexcept { return w_; }
 
@@ -283,6 +285,14 @@ public:
     }
     /// Bumps on every change: the history epoch's source.
     [[nodiscard]] std::uint64_t seq() const noexcept { return seq_; }
+    /// Bumps on the changes that rewrite rows -- not on a line pushed after a
+    /// closed one, nor on eviction. Between bumps, visible row k is the row
+    /// numbered row_base() + k, whatever was pushed or evicted since: a cache
+    /// of painted rows keyed so stays good across a flood.
+    [[nodiscard]] std::uint64_t edit_seq() const noexcept { return edit_seq_; }
+    [[nodiscard]] std::uint64_t row_base() const noexcept {
+        return front_ < lines_.size() ? start_[front_] + head_rows_ : total_;
+    }
 
     // ── edits a resize makes (all at the current width) ─────────────────────
 
@@ -356,6 +366,7 @@ public:
             n = 0;
         }
         ++seq_;
+        ++edit_seq_;
     }
 
     /// The reference reflow re-cut every painted history row on each resize:
@@ -635,6 +646,7 @@ private:
                   : ln.wide ? rows_of(ln, w_)
                             : (ln.len + static_cast<std::uint32_t>(w_) - 1) / static_cast<std::uint32_t>(w_);
         lines_.push_back(std::move(ln));
+        if (open_) ++edit_seq_;   // the line before was open: its last row no longer is
         open_ = open;
         ++seq_;
         return first_id_ + lines_.size() - 1;
@@ -784,6 +796,7 @@ private:
         release(ln);
         put_owned(ln, tmp.data(), static_cast<std::uint32_t>(tmp.size()));
         ++seq_;
+        ++edit_seq_;
     }
     void release(Line &ln) {
         if (ln.packed) {
@@ -832,6 +845,7 @@ private:
         start_[front_] += head_rows_;
         head_rows_ = 0;
         ++seq_;
+        ++edit_seq_;
     }
     /// Reclaim dead space once it is half the arena: O(1) amortised.
     /// (compact_due: whether any of it is due, cheap enough for every row)
@@ -961,7 +975,7 @@ private:
         }
         forget_run();
     }
-    void dirty() { ++seq_; if (w_ > 0) set_width(w_); }
+    void dirty() { ++seq_; ++edit_seq_; if (w_ > 0) set_width(w_); }
 
     std::vector<Line> lines_;
     // The frozen arenas in-place lines read, each with the count of lines
@@ -1012,6 +1026,7 @@ private:
     bool open_ = false;                  // the last line soft-wraps into what follows
     std::int32_t w_ = 0;
     std::uint64_t seq_ = 0;
+    std::uint64_t edit_seq_ = 0;
     mutable std::size_t hint_line_ = ~std::size_t{0};
     mutable std::uint32_t hint_row_ = 0, hint_at_ = 0;
     mutable std::int32_t hint_w_ = 0;
