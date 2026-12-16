@@ -780,19 +780,20 @@ void Screen::put_ascii_run(std::string_view ascii) {
         const std::size_t take = std::min(room, n - i);
         if (take > 0) {
             stamp(r);
-            Cell *base = cell_ptr(cursor_.row, Col{col});
+            Cell *row = ring_.view_row(r);   // once: each lookup is the ring's slot arithmetic
+            Cell *base = row + col;
             // Boundary wide-pair cleanup (the run writes width-1 over [col,
             // col+take)): if it STARTS on a spacer, blank the orphaned wide lead
             // just left of it; if the cell just PAST the run is a spacer, blank
             // it (its lead is being overwritten). Otherwise a prompt redrawing
             // ASCII over old CJK leaves half-glyph orphans (gaps / stale cells).
             if (base[0].width == 0 && col > 0) {
-                Cell *lead = cell_ptr(cursor_.row, Col{col - 1});
+                Cell *lead = row + (col - 1);
                 if (lead->width == 2) *lead = blank_cell();
             }
             const std::int32_t endc = col + static_cast<std::int32_t>(take);
             if (endc < size_.cols) {
-                Cell *after = cell_ptr(cursor_.row, Col{endc});
+                Cell *after = row + endc;
                 if (after->width == 0) *after = blank_cell();
             }
             // One template cell (pen, width, link) built once per span, held
