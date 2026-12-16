@@ -76,9 +76,34 @@ struct WindowOp {
     std::int32_t x = 0, y = 0; // move: pixel position
 };
 
+// A desktop notification the program asked for: OSC 9 (iTerm2's), OSC 777 ;
+// notify (urxvt's, foot's, Ghostty's) or OSC 99 (kitty's: ids, chunks,
+// urgency, when to show). Plain text (C0 controls removed); a notification
+// without a title has its body as the title.
+struct Notify {
+    std::string title, body;
+    // OSC 99 i=: a later notification with the same id replaces this one
+    // ("": never replaced), and `close` closes it
+    std::string id;
+    enum class When : std::uint8_t { always, unfocused, invisible };
+    When when = When::always;   // show only if the window is unfocused / unfocused and hidden
+    std::uint8_t urgency = 1;   // 0 low, 1 normal, 2 critical
+    bool close = false;         // close notification `id`: nothing to show
+    std::int32_t expire_ms = -1;   // -1: the OS's policy; 0: never; else after this long
+};
+
+// The program's progress (OSC 9 ; 4: ConEmu's, Windows Terminal's, Ghostty's),
+// for the tab or the taskbar. `none` takes it away.
+struct Progress {
+    enum class State : std::uint8_t { none, normal, error, indeterminate, paused };
+    State state = State::none;
+    std::uint8_t percent = 0;   // 0..100 (normal, error and paused may carry one)
+    friend bool operator==(const Progress &, const Progress &) = default;
+};
+
 // The closed set of effects. Adding a new kind of side effect means adding a
 // variant here and a case in the Runtime — the compiler enforces completeness.
-using Cmd = std::variant<WriteChild, SetClipboard, SetTitle, ResizePty, RingBell, Quit, WindowOp>;
+using Cmd = std::variant<WriteChild, SetClipboard, SetTitle, ResizePty, RingBell, Quit, WindowOp, Notify, Progress>;
 
 // A batch of effects returned from one update step (often empty).
 using Cmds = std::vector<Cmd>;

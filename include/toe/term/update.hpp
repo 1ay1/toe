@@ -88,6 +88,11 @@ struct Model {
     std::string working_dir{};
     // OSC 52 selections the program set, base64, by target (s p q c 0-7).
     std::map<char, std::string> selections{};
+    // OSC 9 ; 4: the program's progress, as last reported (also sent as a
+    // Progress effect whenever it changes).
+    Progress progress{};
+    // OSC 99 notifications still arriving in chunks (d=0), by id.
+    std::map<std::string, Notify> notify_pending{};
     // OSC 133 shell integration: the semantic zone the cursor is currently in.
     // A host can use prompt marks to implement jump-to-previous-prompt, and the
     // command zone to time command duration.

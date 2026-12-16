@@ -8,6 +8,7 @@
 #include "toe/term/palette.hpp"
 #include "toe/term/xcolor.hpp"
 
+#include <cctype>
 #include <cstdio>
 #include <optional>
 
@@ -238,6 +239,147 @@ std::string encode_base64(std::string_view in) {
 
 // Handle one OSC string, appending any effects. OSC is handled here (not in
 // Screen) because colour replies need the Model's configured palette.
+
+// Notification text is plain text: C0 controls (and DEL) go, and it is
+// capped (a program can send a lot; a notification shows a few lines).
+constexpr std::size_t kNotifyCap = 4096;
+void append_text(std::string &to, std::string_view s) {
+    for (const char ch : s) {
+        if (to.size() >= kNotifyCap) break;
+        const auto u = static_cast<unsigned char>(ch);
+        if (u < 0x20 || u == 0x7f) continue;
+        to += ch;
+    }
+}
+void emit_notify(Notify n, Cmds &out) {
+    if (n.title.empty()) std::swap(n.title, n.body);   // the body stands in for a missing title
+    if (n.title.empty()) return;                       // neither: nothing to show
+    out.emplace_back(std::move(n));
+}
+
+// OSC 9 ; rest. ConEmu's numbered sub-commands (9;1 .. 9;12: 9;4 progress,
+// 9;9 working directory) when `rest` starts with one; otherwise iTerm2's
+// notification text -- as Ghostty and Windows Terminal tell them apart.
+void handle_osc9(Model &m, std::string_view rest, Cmds &out) {
+    std::size_t k = 0;
+    int sub = 0;
+    while (k < rest.size() && k < 3 && rest[k] >= '0' && rest[k] <= '9') sub = sub * 10 + (rest[k++] - '0');
+    const bool conemu = k > 0 && sub >= 1 && sub <= 12 && (k == rest.size() || rest[k] == ';');
+    if (!conemu) {
+        Notify n;
+        append_text(n.body, rest);
+        emit_notify(std::move(n), out);
+        return;
+    }
+    const std::string_view args = k < rest.size() ? rest.substr(k + 1) : std::string_view{};
+    if (sub == 9) {
+        // ConEmu's (and Windows Terminal's) working directory, a plain path,
+        // often quoted -- what PowerShell and cmd prompts send on Windows,
+        // where OSC 7 is rare.
+        std::string_view p = args;
+        if (p.size() >= 2 && p.front() == '"' && p.back() == '"') p = p.substr(1, p.size() - 2);
+        if (!p.empty()) m.working_dir = std::string{p};
+    } else if (sub == 4) {
+        // 9 ; 4 ; state ; percent -- 0 none, 1 normal, 2 error, 3
+        // indeterminate, 4 paused (a warning). Missing fields are 0.
+        int st = 0, pc = 0;
+        std::size_t i = 0;
+        for (; i < args.size() && args[i] >= '0' && args[i] <= '9'; ++i) st = std::min(st * 10 + (args[i] - '0'), 99);
+        if (i < args.size() && args[i] == ';')
+            for (++i; i < args.size() && args[i] >= '0' && args[i] <= '9'; ++i) pc = std::min(pc * 10 + (args[i] - '0'), 999);
+        if (st > 4) return;   // unknown: ignored
+        Progress p;
+        p.state = static_cast<Progress::State>(st);
+        p.percent = static_cast<std::uint8_t>(std::min(pc, 100));
+        if (p.state == Progress::State::none || p.state == Progress::State::indeterminate) p.percent = 0;
+        if (p != m.progress) {
+            m.progress = p;
+            out.emplace_back(p);
+        }
+    }
+    // (the rest -- sleep, message box, tab title, macros -- not here)
+}
+
+// OSC 99 ; metadata ; payload -- kitty's desktop notifications
+// (sw.kovidgoyal.net/kitty/desktop-notifications). Chunks (d=0) gather by id
+// until one says done; title/body may be base64 (e=1). Supported: p=title,
+// body, close, ?; u (urgency), o (when), w (expiry). Unknown keys and
+// payload types are ignored, as the spec asks.
+void handle_osc99(Model &m, std::string_view rest, Cmds &out, bool bel) {
+    const auto semi = rest.find(';');
+    if (semi == std::string_view::npos) return;   // both semicolons are required
+    const std::string_view meta = rest.substr(0, semi), payload = rest.substr(semi + 1);
+    std::string id;
+    std::string_view type = "title";
+    bool done = true, b64 = false;
+    int urgency = -1, expire = -2;
+    std::optional<Notify::When> when;
+    for (std::size_t a = 0; a <= meta.size();) {
+        std::size_t b = meta.find(':', a);
+        if (b == std::string_view::npos) b = meta.size();
+        const std::string_view kv = meta.substr(a, b - a);
+        a = b + 1;
+        if (kv.size() < 2 || kv[1] != '=') continue;
+        const std::string_view v = kv.substr(2);
+        switch (kv[0]) {
+        case 'i':
+            id.clear();
+            for (const char ch : v.substr(0, 128))
+                if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_' || ch == '+' || ch == '.') id += ch;
+            break;
+        case 'd': done = v != "0"; break;
+        case 'e': b64 = v == "1"; break;
+        case 'p': type = v; break;
+        case 'u': if (v == "0" || v == "1" || v == "2") urgency = v[0] - '0'; break;
+        case 'o':
+            if (v == "always") when = Notify::When::always;
+            else if (v == "unfocused") when = Notify::When::unfocused;
+            else if (v == "invisible") when = Notify::When::invisible;
+            break;
+        case 'w': {
+            int w = 0;
+            bool neg = false, ok = !v.empty();
+            std::size_t i = 0;
+            if (ok && v[0] == '-') { neg = true; i = 1; ok = v.size() > 1; }
+            for (; ok && i < v.size(); ++i) {
+                if (v[i] < '0' || v[i] > '9') ok = false;
+                else w = std::min(w * 10 + (v[i] - '0'), 86'400'000);
+            }
+            if (ok) expire = neg ? -1 : w;
+            break;
+        }
+        default: break;
+        }
+    }
+    const std::string term = bel ? "\a" : "\x1b\\";
+    const std::string rid = id.empty() ? "0" : id;
+    if (type == "?") {   // what this terminal implements (the host shows them)
+        out.emplace_back(WriteChild{"\x1b]99;i=" + rid + ":p=?;p=title,body,?:o=always,unfocused,invisible:u=0,1,2:w=1" + term});
+        return;
+    }
+    if (type == "close") {
+        if (id.empty()) return;   // no id: a no-op
+        m.notify_pending.erase(id);
+        Notify n;
+        n.id = id;
+        n.close = true;
+        out.emplace_back(std::move(n));
+        return;
+    }
+    if (type != "title" && type != "body") return;   // icon, buttons, alive, ...: not here
+    if (m.notify_pending.size() >= 16 && !m.notify_pending.contains(id)) m.notify_pending.clear();   // (abandoned chunks)
+    Notify &n = m.notify_pending[id];
+    n.id = id;
+    if (urgency >= 0) n.urgency = static_cast<std::uint8_t>(urgency);
+    if (when) n.when = *when;
+    if (expire >= -1) n.expire_ms = expire;
+    append_text(type == "title" ? n.title : n.body, b64 ? std::string_view{decode_base64(payload)} : payload);
+    if (!done) return;
+    Notify ready = std::move(n);
+    m.notify_pending.erase(id);
+    emit_notify(std::move(ready), out);
+}
+
 void handle_osc(Model &m, std::string_view d, Cmds &out, std::int64_t now_ms, bool bel) {
     if (d.size() >= 2 && (d.starts_with("0;") || d.starts_with("1;") || d.starts_with("2;"))) {
         // OSC 0: icon + window title; OSC 1: icon; OSC 2: window.
@@ -294,13 +436,20 @@ void handle_osc(Model &m, std::string_view d, Cmds &out, std::int64_t now_ms, bo
         // reads m.working_dir to spawn new tabs/splits in the same place; the
         // command log snapshots it per prompt for per-block cwd context.
         m.working_dir = std::string{d.substr(2)};
-    } else if (d.starts_with("9;9;")) {
-        // OSC 9;9: ConEmu's (and Windows Terminal's) working directory, a
-        // plain path, often quoted -- what PowerShell and cmd prompts send on
-        // Windows, where OSC 7 is rare.
-        std::string_view p = d.substr(4);
-        if (p.size() >= 2 && p.front() == '"' && p.back() == '"') p = p.substr(1, p.size() - 2);
-        if (!p.empty()) m.working_dir = std::string{p};
+    } else if (d.starts_with("9;")) {
+        // OSC 9: ConEmu's numbered sub-commands (progress, working
+        // directory) or iTerm2's notification text
+        handle_osc9(m, d.substr(2), out);
+    } else if (d.starts_with("99;")) {
+        handle_osc99(m, d.substr(3), out, bel);
+    } else if (d.starts_with("777;notify;")) {
+        // OSC 777 ; notify ; title ; body (urxvt's, foot's, Ghostty's)
+        const std::string_view rest = d.substr(11);
+        const auto semi = rest.find(';');
+        Notify n;
+        append_text(n.title, rest.substr(0, semi));
+        if (semi != std::string_view::npos) append_text(n.body, rest.substr(semi + 1));
+        emit_notify(std::move(n), out);
     } else if (d == "133;A" || d.starts_with("133;A;")) {
         // FTCS_PROMPT: a new prompt begins — open a fresh command block, tagged
         // with the cwd known so far.
@@ -344,12 +493,6 @@ void handle_osc(Model &m, std::string_view d, Cmds &out, std::int64_t now_ms, bo
         }
         m.commands.mark_finished(cursor_abs_row(m), code, now_ms);
         m.shell_zone = Model::ShellZone::unknown;
-    } else if (d.starts_with("9;")) {
-        // OSC 9: a desktop notification body (iTerm2/kitty style). Surface it to
-        // the host as a titled notification via SetTitle-adjacent channel; here
-        // we route the text through a RingBell + the host can read it if wired.
-        // Minimal: ring the bell so the user is alerted even without a daemon.
-        out.emplace_back(RingBell{});
     } else if (d.starts_with("8;")) {
         // OSC 8 hyperlink: 8 ; params ; URI. `params` may hold id=... An empty
         // URI (or the whole thing being just "8;;") closes the current link.

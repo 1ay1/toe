@@ -112,7 +112,9 @@ modes, bracketed paste, focus reporting, all four mouse encodings, soft-wrap
 reflow on resize (scrollback included, in O(screen): history is held as logical
 lines and never re-wrapped), scroll regions with left/right margins,
 synchronized output (DEC 2026), OSC 8 hyperlinks, OSC 7 cwd, OSC 133 shell
-integration, OSC 10/11/12 + 4/104 dynamic colours, DEC line attributes
+integration, OSC 10/11/12 + 4/104 dynamic colours, desktop notifications
+(OSC 9, OSC 777;notify and kitty's OSC 99 with ids, chunks, urgency and
+query), OSC 9;4 progress, DEC line attributes
 (double-width/height, DECALN), tab stops, insert/delete/erase/repeat, and the
 full device-query set (DA/DSR/XTVERSION/XTGETTCAP/DECRQSS/DECRQM).
 
