@@ -45,6 +45,8 @@
 #define TOE_TERM_LINELOG_HPP
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -56,8 +58,91 @@
 
 #include "toe/term/cell.hpp"
 #include "toe/term/rowring.hpp"
+#include "toe/core/target.hpp"
+
+#if defined(TOE_FORCE_SCALAR)
+#elif TOE_ISA_SSE2
+#include <emmintrin.h>
+#define TOE_LOG_SSE2 1
+#elif TOE_ISA_NEON
+#include <arm_neon.h>
+#define TOE_LOG_NEON 1
+#endif
 
 namespace toe::term {
+
+namespace linelog_detail {
+struct Words {
+    std::uint64_t a, b, c;
+};
+static_assert(sizeof(Words) == sizeof(Cell) && offsetof(Cell, cp) == 0 && offsetof(Cell, pen) == 4 &&
+              offsetof(Cell, link) == 22, "the masks below name Cell's bytes");
+/// The mask clearing bytes [from, to) of a Cell (and [from2, to2)).
+constexpr Words mask_out(std::size_t from, std::size_t to, std::size_t from2 = 0, std::size_t to2 = 0) {
+    std::array<std::uint8_t, sizeof(Words)> m{};
+    for (std::size_t i = 0; i < m.size(); ++i)
+        m[i] = (i >= from && i < to) || (i >= from2 && i < to2) ? 0 : 0xFF;
+    return std::bit_cast<Words>(m);
+}
+inline constexpr std::size_t kCpLow = std::endian::native == std::endian::little ? 0 : 3;
+inline constexpr Words kByteRun = mask_out(kCpLow, kCpLow + 1);   // the glyph byte
+
+/// How far a byte run goes from cell `j` (cells [j, n) of c), its first
+/// cell's words `k`: the first cell from j that differs from k in more than
+/// its glyph byte, writing the bytes of those before it to b. Two cells are
+/// 48 bytes, three 16-byte vectors: one masked compare takes two at a time.
+inline std::uint32_t byte_run_end(const Cell *c, std::uint32_t j, std::uint32_t n, const Words &k,
+                                  std::uint8_t *b) noexcept {
+#if defined(TOE_LOG_SSE2) || defined(TOE_LOG_NEON)
+    if (n - j >= 2) {
+        // the run's first cell twice, and the mask of everything but the
+        // two glyph bytes (cell 0's byte 0 and cell 1's byte 24, i.e. byte
+        // 8 of the second vector)
+        alignas(16) std::uint8_t kk[48], mm[48];
+        std::memcpy(kk, &k, 24);
+        std::memcpy(kk + 24, &k, 24);
+        const Words m = kByteRun;
+        std::memcpy(mm, &m, 24);
+        std::memcpy(mm + 24, &m, 24);
+#if defined(TOE_LOG_SSE2)
+        const auto ld = [](const void *p) { return _mm_loadu_si128(static_cast<const __m128i *>(p)); };
+        const __m128i k0 = ld(kk), k1 = ld(kk + 16), k2 = ld(kk + 32);
+        const __m128i m0 = ld(mm), m1 = ld(mm + 16), m2 = ld(mm + 32);
+        const __m128i zero = _mm_setzero_si128();
+        for (; n - j >= 2; j += 2) {
+            const auto *q = reinterpret_cast<const std::uint8_t *>(c + j);
+            const __m128i v = _mm_or_si128(_mm_or_si128(_mm_and_si128(_mm_xor_si128(ld(q), k0), m0),
+                                                         _mm_and_si128(_mm_xor_si128(ld(q + 16), k1), m1)),
+                                           _mm_and_si128(_mm_xor_si128(ld(q + 32), k2), m2));
+            if (_mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) != 0xFFFF) break;
+            b[j] = static_cast<std::uint8_t>(c[j].cp);
+            b[j + 1] = static_cast<std::uint8_t>(c[j + 1].cp);
+        }
+#else
+        const uint8x16_t k0 = vld1q_u8(kk), k1 = vld1q_u8(kk + 16), k2 = vld1q_u8(kk + 32);
+        const uint8x16_t m0 = vld1q_u8(mm), m1 = vld1q_u8(mm + 16), m2 = vld1q_u8(mm + 32);
+        for (; n - j >= 2; j += 2) {
+            const auto *q = reinterpret_cast<const std::uint8_t *>(c + j);
+            const uint8x16_t v = vorrq_u8(vorrq_u8(vandq_u8(veorq_u8(vld1q_u8(q), k0), m0),
+                                                   vandq_u8(veorq_u8(vld1q_u8(q + 16), k1), m1)),
+                                          vandq_u8(veorq_u8(vld1q_u8(q + 32), k2), m2));
+            const uint64x2_t w = vreinterpretq_u64_u8(v);
+            if ((vgetq_lane_u64(w, 0) | vgetq_lane_u64(w, 1)) != 0) break;
+            b[j] = static_cast<std::uint8_t>(c[j].cp);
+            b[j + 1] = static_cast<std::uint8_t>(c[j + 1].cp);
+        }
+#endif
+    }
+#endif
+    for (; j < n; ++j) {
+        Words w;
+        std::memcpy(&w, c + j, sizeof w);
+        if ((((w.a ^ k.a) & kByteRun.a) | ((w.b ^ k.b) & kByteRun.b) | ((w.c ^ k.c) & kByteRun.c)) != 0) break;
+        b[j] = static_cast<std::uint8_t>(c[j].cp);
+    }
+    return j;
+}
+}  // namespace linelog_detail
 
 class LineLog {
 public:
@@ -705,19 +790,36 @@ private:
         pens_.push_back(p);
         return last_pen_;
     }
+    /// A Cell as its three words, and the mask over them that a byte run
+    /// ignores: within a run of a byte line, a cell differs from the run's
+    /// first only in the low byte of its code point (the rest must match,
+    /// so the compare also says the cell packs). One masked 3-word compare
+    /// a cell splits the runs, checks the cells and finds their bytes.
+    using Words = linelog_detail::Words;
+    [[nodiscard]] static Words words(const Cell &x) noexcept {
+        Words w;
+        std::memcpy(&w, &x, sizeof w);
+        return w;
+    }
     /// Encode c[0, n) at the end of runs_/bytes_, `gw` bytes a cell,
     /// continuing `last` (the line's last run, if it is the arena's last)
     /// where pen and link match. Else the arenas as they were, and why: the
-    /// pen table filled, or (glyph words: checked as they are written, the
-    /// line read once) a cell fits no word. `wide`: set if any cell is not
-    /// single width (words; a byte is).
+    /// pen table filled, or a cell fits no byte (gw 1) / no word (gw 4) --
+    /// checked as the line is written, so the usual line is read once.
+    /// `wide`: set if any cell is not single width (words; a byte is).
     enum class Enc : std::uint8_t { ok, full, unfit };
     [[nodiscard]] Enc encode(const Cell *c, std::uint32_t n, bool merge_last, std::uint32_t gw, bool &wide) {
         const std::size_t r0 = runs_.size(), b0 = bytes_.size();
         const std::uint32_t count0 = merge_last ? runs_.back().count : 0;
+        const auto undo = [&](Enc why) {
+            runs_.resize(r0);
+            if (merge_last) runs_.back().count = count0;
+            bytes_.resize(b0);
+            return why;
+        };
+        bytes_.resize(b0 + std::size_t{n} * gw);
+        std::uint8_t *b = bytes_.data() + b0;
         if (gw != 1) {
-            bytes_.resize(b0 + std::size_t{n} * gw);
-            std::uint8_t *b = bytes_.data() + b0;
             std::uint32_t bad = 0, widths = 0;
             for (std::uint32_t i = 0; i < n; ++i) {
                 const Cell &x = c[i];
@@ -726,40 +828,43 @@ private:
                 const std::uint32_t w = word_of(x);
                 std::memcpy(b + 4 * static_cast<std::size_t>(i), &w, sizeof w);
             }
-            if (bad != 0) {
-                bytes_.resize(b0);
-                return Enc::unfit;
-            }
+            if (bad != 0) return undo(Enc::unfit);
             wide = wide || (widths & ~2u) != 0;
-        } else if (n <= 32) {   // a short line: push_back stays inline (resize is a call)
-            if (bytes_.capacity() - b0 < n) bytes_.reserve(std::max<std::size_t>(2 * bytes_.capacity(), b0 + n));
-            for (std::uint32_t i = 0; i < n; ++i) bytes_.push_back(static_cast<std::uint8_t>(c[i].cp));
-        } else {
-            bytes_.resize(b0 + n);
-            std::uint8_t *b = bytes_.data() + b0;
-            for (std::uint32_t i = 0; i < n; ++i) b[i] = static_cast<std::uint8_t>(c[i].cp);
         }
         // Run by run: a run's cells compare (word-wide) against its first,
-        // and only the first is looked up in the pen table.
+        // and only the first is looked up in the pen table. Byte lines write
+        // their bytes here too, and a run's first cell is where one that
+        // does not pack shows (the masked compare lets none past).
+        const bool bytes = gw == 1;
         std::uint32_t i = 0;
         if (merge_last) {
             Run &last = runs_.back();
-            const Pen lp = pens_[last.pen];
-            while (i < n && c[i].link == last.link && c[i].pen == lp) ++i;
+            Cell k0;   // the run's style, and a byte glyph's width and marks
+            k0.cp = 0;
+            k0.pen = pens_[last.pen];
+            k0.link = last.link;
+            const Words k = words(k0);
+            if (bytes) {
+                i = linelog_detail::byte_run_end(c, 0, n, k, b);
+            } else {
+                while (i < n && c[i].link == k0.link && c[i].pen == k0.pen) ++i;
+            }
             last.count += i;
         }
         while (i < n) {
             const Cell &s = c[i];
+            if (bytes && !packable(s)) return undo(Enc::unfit);
+            const Words k = words(s);
             std::uint32_t j = i + 1;
-            while (j < n && c[j].link == s.link && c[j].pen == s.pen) ++j;
+            if (bytes) {
+                b[i] = static_cast<std::uint8_t>(s.cp);
+                j = linelog_detail::byte_run_end(c, j, n, k, b);
+            } else {
+                while (j < n && c[j].link == s.link && c[j].pen == s.pen) ++j;
+            }
             const std::int32_t p = last_pen_ < pens_.size() && pens_[last_pen_] == s.pen ? static_cast<std::int32_t>(last_pen_)
                                                                                          : pen_index(s.pen);
-            if (p < 0) {
-                runs_.resize(r0);
-                if (merge_last) runs_.back().count = count0;
-                bytes_.resize(b0);
-                return Enc::full;
-            }
+            if (p < 0) return undo(Enc::full);
             runs_.push_back(Run{j - i, static_cast<std::uint16_t>(p), s.link});
             i = j;
         }
@@ -777,14 +882,22 @@ private:
         forget_run();
         bool wide = false;
         if (packing_ && n > 0) {
-            // all_of first: the usual line is bytes, and that scan is all it costs
-            const std::uint32_t gw = std::all_of(c, c + n, packable) ? 1 : 4;
+            // bytes first (the usual line); a line that does not fit them
+            // is found out where it stops fitting, and tries glyph words.
+            // After a word line, the next is likely one too: the plain scan
+            // (which stops at the first glyph no byte holds) decides first.
+            std::uint32_t gw = last_words_ && !std::all_of(c, c + n, packable) ? 4 : 1;
             // a full pen table gets one garbage collection (if it is mostly
             // garbage: amortised) before the line gives up and goes raw
             for (int attempt = 0; attempt < 2; ++attempt) {
                 const std::uint64_t roff = rbase_ + runs_.size(), boff = bbase_ + bytes_.size();
-                const Enc e = encode(c, n, false, gw, wide);
+                Enc e = encode(c, n, false, gw, wide);
+                if (e == Enc::unfit && gw == 1) {
+                    gw = 4;
+                    e = encode(c, n, false, gw, wide);
+                }
                 if (e == Enc::ok) {
+                    last_words_ = gw != 1;
                     ln.packed = true;
                     ln.gw = static_cast<std::uint8_t>(gw);
                     ln.off = boff;
@@ -807,8 +920,8 @@ private:
             ln.roff + ln.nruns != rbase_ + runs_.size())
             return false;
         bool wide = false;
-        if (ln.gw == 1 && !std::all_of(c, c + n, packable)) return false;   // (re-encoded whole, as words)
         forget_run();
+        // (unfit: a byte line given what is no byte -- re-encoded whole, as words)
         if (encode(c, n, ln.nruns > 0, ln.gw, wide) != Enc::ok) return false;
         ln.len += n;
         ln.nruns = static_cast<std::uint32_t>(rbase_ + runs_.size() - ln.roff);
@@ -1090,6 +1203,7 @@ private:
     std::size_t live_pens_ = 0;
     std::uint64_t live_runs_ = 0, runs_freed_ = 0;   // runs at the last rebuild, and freed since
     bool packing_ = true;
+    bool last_words_ = false;            // the last line packed was glyph words (put_owned's guess)
     bool open_ = false;                  // the last line soft-wraps into what follows
     std::int32_t w_ = 0;
     std::uint64_t seq_ = 0;
