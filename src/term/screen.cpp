@@ -2296,7 +2296,10 @@ void Screen::set_private_mode(int mode, bool set) {
         }
         break;
     case 2027: grapheme_clusters_ = set; break;   // grapheme clustering (on by default)
-    case 2031: color_scheme_report_ = set; break; // light/dark change notifications
+    case 2031: // light/dark change notifications: from the side it is on now
+        color_scheme_report_ = set;
+        known_dark_ = dark_scheme();
+        break;
     case 2048: in_band_resize_ = set; break;   // in-band resize reports
     case 2029: // passive mouse tracking (Contour's vt-extensions): the app gets
                // clicks and motion (SGR, button-event tracking implied), the
@@ -3373,8 +3376,9 @@ void Screen::csi(const vt::CsiDispatch &d) {
             break;
         case 75: if (dec) reply("\x1b[?70n"); break;           // data integrity: no errors
         case 85: if (dec) reply("\x1b[?83n"); break;           // multi-session: not configured
-        case 996: // color-scheme query (contour/kitty): dark
-            if (dec) reply("\x1b[?997;1n");
+        case 996: // color-scheme query (contour/kitty/ghostty): 1 dark, 2 light
+            if (dec) reply(dark_scheme() ? "\x1b[?997;1n" : "\x1b[?997;2n");
+            known_dark_ = dark_scheme();
             break;
         default: break;
         }

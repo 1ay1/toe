@@ -161,6 +161,28 @@ int main() {
         expect(!m.screen.reverse_video(), "RIS clears DECSCNM");
     }
 
+    // --- light or dark: CSI ? 996 n, and mode 2031's notices ---------------------
+    {
+        term::Model m{term::Config{}, Extent{10, 2}};
+        auto &s = m.screen;
+        const Rgb ink = rgb(30, 30, 40), paper = rgb(250, 250, 245);
+        expect(ask(m, "\033[?996n") == "\033[?997;1n", "996: the default scheme is dark");
+        s.set_base_palette(scheme(), ink, paper);
+        expect(ask(m, "\033[?996n") == "\033[?997;2n", "996: a light scheme answers 2");
+        expect(s.take_color_scheme_report().empty(), "2031 off: no notice owed");
+        (void)term::feed_output(m, "\033[?2031h");
+        expect(ask(m, "\033[?2031$p") == "\033[?2031;1$y", "DECRQM ?2031 reports set");
+        s.set_base_palette(scheme(), paper, ink);
+        expect(s.take_color_scheme_report() == "\033[?997;1n", "2031: light -> dark notifies dark");
+        expect(s.take_color_scheme_report().empty(), "2031: a notice is sent once");
+        s.set_base_palette(scheme(), rgb(200, 200, 200), rgb(10, 10, 10));
+        expect(s.take_color_scheme_report().empty(), "2031: dark -> dark is no news");
+        s.set_default_palette_colors(ink, paper);
+        expect(s.take_color_scheme_report() == "\033[?997;2n", "2031: the legacy path notifies light");
+        (void)term::feed_output(m, "\033]11;#000000\033\\");
+        expect(ask(m, "\033[?996n") == "\033[?997;2n", "996: the app's own OSC 11 is not the user's scheme");
+    }
+
     std::printf(failures ? "color: %d FAILURES\n" : "color: PASS\n", failures);
     return failures ? 1 : 0;
 }

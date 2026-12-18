@@ -9,6 +9,7 @@
 #ifndef TOE_TERM_SCREEN_HPP
 #define TOE_TERM_SCREEN_HPP
 
+#include <cmath>
 #include <cstdint>
 #include <set>
 #include <optional>
@@ -926,6 +927,14 @@ private:
     bool alt_scroll_{false};        // ?1007 alternate scroll
     bool meta_sends_esc_{false};    // ?1036
     bool color_scheme_report_{false};  // ?2031: report light/dark changes
+    bool known_dark_{true};            // the side the app last heard (2031 set, 996, a notice)
+    static double luma(Rgb c) noexcept { // WCAG relative luminance
+        const auto lin = [](std::uint8_t v) {
+            const double s = v / 255.0;
+            return s <= 0.04045 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+    }
     bool in_band_resize_{false};    // ?2048: report resizes in-band
     bool passive_mouse_{false};     // ?2029: passive mouse tracking
     bool passive_mouse_capable_{false};
@@ -972,6 +981,23 @@ public:
     [[nodiscard]] bool backarrow_sends_bs() const noexcept { return decbkm_; }
     [[nodiscard]] bool keyboard_locked() const noexcept { return kam_; }
     [[nodiscard]] bool color_scheme_reports() const noexcept { return color_scheme_report_; }
+    // Light or dark (CSI ? 996 n, DSR 997): the configured paper against the
+    // configured text, so a mid-grey paper under dark text is light. The
+    // app's own OSC 11 does not count: it asks what the user's scheme is.
+    [[nodiscard]] bool dark_scheme() const noexcept {
+        return luma(palette_.base_bg()) <= luma(palette_.base_fg());
+    }
+    // Mode 2031 (colour-palette update notifications, contour/kitty/ghostty):
+    // once the configured scheme (set_base_palette) is on the other side of
+    // light/dark from what the app last heard, the DSR 997 it asked for
+    // (CSI ? 997 ; 1 n dark, 2 light); empty when none is owed. Taking it
+    // marks it heard. A palette set outside apply() has no reply sink, so the
+    // embedder writes this to the child itself.
+    [[nodiscard]] std::string take_color_scheme_report() {
+        if (!color_scheme_report_ || dark_scheme() == known_dark_) return {};
+        known_dark_ = dark_scheme();
+        return known_dark_ ? "\x1b[?997;1n" : "\x1b[?997;2n";
+    }
     [[nodiscard]] bool in_band_resize() const noexcept { return in_band_resize_; }
 
 private:
