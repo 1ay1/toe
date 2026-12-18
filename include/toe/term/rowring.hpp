@@ -30,7 +30,9 @@
 #include <cstdint>
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <new>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -47,6 +49,23 @@
 #include "toe/term/cell.hpp"
 
 namespace toe::term {
+
+// Sizes computed from a grid's dimensions and a history cap. The Screen
+// bounds both (kMaxCols, kMaxRows, kMaxHistory), so on a 64-bit target none
+// of these can wrap; on a 32-bit one (or a host driving RowRing directly)
+// they can, and a wrapped size allocates a small block that every later
+// row index then runs past. So each is checked: a size that doesn't fit
+// is std::bad_array_new_length, the allocator's own signal, never a wrap.
+namespace ring_size {
+[[nodiscard]] inline std::size_t mul(std::size_t a, std::size_t b) {
+    if (b != 0 && a > std::numeric_limits<std::size_t>::max() / b) throw std::bad_array_new_length();
+    return a * b;
+}
+[[nodiscard]] inline std::size_t add(std::size_t a, std::size_t b) {
+    if (a > std::numeric_limits<std::size_t>::max() - b) throw std::bad_array_new_length();
+    return a + b;
+}
+} // namespace ring_size
 
 // The ring's cell storage: allocated in full, initialised lazily.
 //
@@ -88,9 +107,13 @@ public:
     // with headroom so a widening drag reallocates once, not per column.
     void reset(std::size_t n, std::size_t prefix, const Cell &fill) {
         if (n > cap_ || n < cap_ / 2) {
+            // (headroom, saturating: it is a wish, not a need). The new block
+            // is had before the old one goes: a failed allocation leaves the
+            // arena as it was.
+            const std::size_t want = n + std::min(n / 8, std::numeric_limits<std::size_t>::max() - n);
+            Cell *p = want != 0 ? allocate(want) : nullptr;
             release();
-            const std::size_t want = n + n / 8;
-            if (want != 0) p_ = allocate(want);
+            p_ = p;
             cap_ = want;
         }
         n_ = n;
@@ -126,9 +149,11 @@ private:
     // THP), a fault per 2 MB; small ones come from the heap as before.
     static constexpr std::size_t kHuge = std::size_t{2} << 20;
     static Cell *allocate(std::size_t cells) {
+        const std::size_t bytes = ring_size::mul(cells, sizeof(Cell));
 #if TOE_HUGE_ARENA
-        const std::size_t bytes = cells * sizeof(Cell);
-        if (bytes >= 4 * kHuge) {
+        // (len + kHuge can't wrap: bytes fits, and is far from SIZE_MAX
+        // when the map succeeds at all; checked all the same)
+        if (bytes >= 4 * kHuge && bytes <= std::numeric_limits<std::size_t>::max() - 2 * kHuge) {
             const std::size_t len = (bytes + kHuge - 1) / kHuge * kHuge;
             void *raw = ::mmap(nullptr, len + kHuge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (raw != MAP_FAILED) {
@@ -145,8 +170,8 @@ private:
     }
     static void deallocate(Cell *p, std::size_t cells) noexcept {
 #if TOE_HUGE_ARENA
-        const std::size_t bytes = cells * sizeof(Cell);
-        if (bytes >= 4 * kHuge) {
+        const std::size_t bytes = cells * sizeof(Cell);   // (allocate checked it)
+        if (bytes >= 4 * kHuge && bytes <= std::numeric_limits<std::size_t>::max() - 2 * kHuge) {
             ::munmap(p, (bytes + kHuge - 1) / kHuge * kHuge);
             return;
         }
@@ -164,21 +189,26 @@ public:
     // scrollback yet); the scrollback slots are filled with `blank` as they
     // are first exposed (fill_to). `blank` is the fill cell.
     void reset(std::int32_t rows, std::int32_t cols, std::size_t scroll, const Cell &blank) {
+        // Sizes first, then the arena: a size that doesn't fit, or memory
+        // that isn't there, throws with the ring untouched.
+        const std::int32_t nrows = rows < 0 ? 0 : rows, ncols = cols < 0 ? 0 : cols;
+        const std::size_t cap = std::max<std::size_t>(ring_size::add(static_cast<std::size_t>(nrows), scroll), 1);
+        arena_.reset(ring_size::mul(cap, static_cast<std::size_t>(ncols)),
+                     static_cast<std::size_t>(nrows) * static_cast<std::size_t>(ncols), blank);
         ++history_seq_;
         perm_on_ = false;
-        rows_ = rows < 0 ? 0 : rows;
-        cols_ = cols < 0 ? 0 : cols;
-        cap_slots_ = static_cast<std::size_t>(rows_) + scroll;
-        if (cap_slots_ == 0) cap_slots_ = 1;
+        rows_ = nrows;
+        cols_ = ncols;
+        cap_slots_ = cap;
         blank_ = blank;
         fill_ = blank;
         blank_line_valid_ = false;
         blank_differs_ = false;
-        arena_.reset(cap_slots_ * static_cast<std::size_t>(cols_),
-                     static_cast<std::size_t>(rows_) * static_cast<std::size_t>(cols_), blank_);
         filled_slots_ = std::min(static_cast<std::size_t>(rows_), cap_slots_);
         wrapped_.assign(cap_slots_, false);
         wide_.assign(cap_slots_, 0);
+        attr_.assign(cap_slots_, 0);
+        any_attr_ = false;
         used_.assign(cap_slots_, 0); // freshly-filled arena: every row all-blank
         head_ = 0;
         high_water_ = static_cast<std::size_t>(rows_); // reset exposes rows_ slots
@@ -197,19 +227,22 @@ public:
         // reset()'s arena fill of the visible rows is skipped: every one of
         // [0, history + rows) is written by the caller. (It filled 10k-line
         // reflows' worth of rows_ x cols_ cells only to overwrite them.)
+        const std::int32_t nrows = rows < 0 ? 0 : rows, ncols = cols < 0 ? 0 : cols;
+        const std::size_t cap = std::max<std::size_t>(ring_size::add(static_cast<std::size_t>(nrows), scroll), 1);
+        arena_.reset(ring_size::mul(cap, static_cast<std::size_t>(ncols)), 0, blank);
         ++history_seq_;
         perm_on_ = false;
-        rows_ = rows < 0 ? 0 : rows;
-        cols_ = cols < 0 ? 0 : cols;
-        cap_slots_ = static_cast<std::size_t>(rows_) + scroll;
-        if (cap_slots_ == 0) cap_slots_ = 1;
+        rows_ = nrows;
+        cols_ = ncols;
+        cap_slots_ = cap;
         blank_ = blank;
         fill_ = blank;
         blank_line_valid_ = false;
         blank_differs_ = false;
-        arena_.reset(cap_slots_ * static_cast<std::size_t>(cols_), 0, blank_);
         wrapped_.assign(cap_slots_, false);
         wide_.assign(cap_slots_, 1);   // painted rows: unknown, assume wide
+        attr_.assign(cap_slots_, 0);
+        any_attr_ = false;
         used_.assign(cap_slots_, 0);
         head_ = 0;
         if (history > scroll) history = scroll;
@@ -309,6 +342,23 @@ public:
     void mark_view_wide(std::int32_t r) noexcept { wide_[slot_of(view_base() + static_cast<std::size_t>(r))] = 1; }
     void set_view_wide(std::int32_t r, bool w) noexcept { wide_[slot_of(view_base() + static_cast<std::size_t>(r))] = w; }
 
+    /// The row's DEC line attribute (ESC # 3/4/5/6; 0 = single width). It is
+    /// part of the row, as in xterm's LineData: it moves with the row through
+    /// every scroll, IL/DL and region rotation, belongs to whichever buffer
+    /// (primary / alternate) owns the ring, and a blanked row is single width
+    /// again (xterm ScrnClearLines / ClearBufRows).
+    [[nodiscard]] std::uint8_t attr_abs(std::size_t abs) const noexcept { return attr_[slot_of(abs)]; }
+    [[nodiscard]] std::uint8_t view_attr(std::int32_t r) const noexcept {
+        return attr_abs(view_base() + static_cast<std::size_t>(r));
+    }
+    void set_view_attr(std::int32_t r, std::uint8_t a) noexcept {
+        attr_[slot_of(view_base() + static_cast<std::size_t>(r))] = a;
+        if (a != 0) any_attr_ = true;
+    }
+    /// May any row hold a line attribute? (False is a promise; true stays
+    /// until the ring is reset -- a fast path's one-bool test.)
+    [[nodiscard]] bool any_attr() const noexcept { return any_attr_; }
+
     // View-relative wrapped accessors (0 = top of visible grid).
     [[nodiscard]] bool view_wrapped(std::int32_t r) const noexcept {
         return wrapped_abs(view_base() + static_cast<std::size_t>(r));
@@ -385,6 +435,7 @@ public:
                 high_water_ = slot + 1;
                 wrapped_[slot] = false; // arena is already blank here
                 wide_[slot] = 0;
+                attr_[slot] = 0;
             } else {
                 blank_row(newbot);
             }
@@ -449,6 +500,7 @@ public:
         used_[slot] = blank_differs_from_fill() ? static_cast<std::size_t>(cols_) : 0;
         wrapped_[slot] = false;
         wide_[slot] = 0;
+        attr_[slot] = 0;
     }
 
     // Copy visible row `src` over visible row `dst`: cells, wrap flag and
@@ -466,6 +518,7 @@ public:
         used_[sd] = used_[ss];
         wrapped_[sd] = wrapped_[ss];
         wide_[sd] = wide_[ss];
+        attr_[sd] = attr_[ss];
     }
 
     // Record that visible row `r` has content out to (exclusive) column `endcol`,
@@ -536,8 +589,10 @@ public:
     // linear arena, cropped/blank-padded to new_cols. The last `new_rows` rows
     // become the visible grid; the rest stay as scrollback (capped by `scroll`).
     // Used for non-reflow resizes (alt screen, or height-only changes).
-    void resize_keep(std::int32_t new_rows, std::int32_t new_cols, std::size_t scroll,
-                     const Cell &blank) {
+    // Returns how many of the oldest rows were dropped (row `abs` is now
+    // `abs - dropped`): what a caller needs to move what rides on the rows.
+    std::size_t resize_keep(std::int32_t new_rows, std::int32_t new_cols, std::size_t scroll,
+                            const Cell &blank) {
         normalize();
         ++history_seq_;
         new_rows = new_rows < 0 ? 0 : new_rows;
@@ -552,53 +607,70 @@ public:
         // Each row's written prefix carries over when the fill does: past it
         // every cell is the old fill, which is the new one (else: assume full).
         const bool same_fill = fill_ == blank;
-        keep_scratch_.assign(old_total * ncols, blank);
-        keep_wrapped_.assign(old_total, false);
-        keep_used_.assign(old_total, ncols);
-        keep_wide_.assign(old_total, 1);
-        for (std::size_t i = 0; i < old_total; ++i) {
-            Cell *dst = keep_scratch_.data() + i * ncols;
+        // The new geometry, sized and checked before anything is touched.
+        const std::size_t new_cap = std::max<std::size_t>(ring_size::add(static_cast<std::size_t>(new_rows), scroll), 1);
+        const std::size_t new_cells = ring_size::mul(new_cap, ncols);
+        // Only the rows that survive are snapshotted: the newest new_cap.
+        const std::size_t drop = old_total > new_cap ? old_total - new_cap : 0;
+        const std::size_t kept = old_total - drop;
+        keep_scratch_.assign(ring_size::mul(kept, ncols), blank);
+        keep_wrapped_.assign(kept, false);
+        keep_used_.assign(kept, ncols);
+        keep_wide_.assign(kept, 1);
+        keep_attr_.assign(kept, 0);
+        for (std::size_t k = 0; k < kept; ++k) {
+            const std::size_t i = drop + k;
+            Cell *dst = keep_scratch_.data() + k * ncols;
             const Cell *src = abs_row(i);
             for (std::int32_t c = 0; c < copy_cols; ++c) dst[static_cast<std::size_t>(c)] = src[c];
-            keep_wrapped_[i] = wrapped_abs(i);
-            if (same_fill) keep_used_[i] = std::min(used_abs(i), ncols);
-            keep_wide_[i] = wide_[slot_of(i)];
+            // A width change can leave a wide glyph's lead without its
+            // spacer: cut off by a narrower row, or a lead that sat alone on
+            // the old last column with columns after it now. Half a glyph
+            // can't be drawn: it goes. (Same width: nothing moved.)
+            if (new_cols != cols_ && copy_cols > 0 &&
+                dst[static_cast<std::size_t>(copy_cols - 1)].width == 2)
+                dst[static_cast<std::size_t>(copy_cols - 1)] = blank;
+            keep_wrapped_[k] = wrapped_abs(i);
+            if (same_fill) keep_used_[k] = std::min(used_abs(i), ncols);
+            keep_wide_[k] = wide_[slot_of(i)];
+            keep_attr_[k] = attr_[slot_of(i)];
         }
-        // Reallocate the arena for the new geometry.
+        const std::size_t live_from_saved = std::min(kept, static_cast<std::size_t>(new_rows));
+        const std::size_t sb = kept - live_from_saved;
+        const std::size_t new_count = sb + static_cast<std::size_t>(new_rows);
+        // Every live row must be valid (the ones not restored below are
+        // blank); the rest of the scrollback fills as it is exposed. (Its
+        // old cells are in the snapshot: the arena can be reused or replaced.)
+        arena_.reset(new_cells, std::min(new_count, new_cap) * ncols, blank);
+        // Now the ring takes the new geometry.
         rows_ = new_rows;
         cols_ = new_cols;
-        cap_slots_ = static_cast<std::size_t>(rows_) + scroll;
-        if (cap_slots_ == 0) cap_slots_ = 1;
+        cap_slots_ = new_cap;
         blank_ = blank;
         fill_ = blank;
         blank_line_valid_ = false;
         blank_differs_ = false;
-        const std::size_t want = cap_slots_;
-        const std::size_t have = old_total;
-        const std::size_t drop = have > want ? have - want : 0;
-        const std::size_t kept = have - drop;
-        const std::size_t live_from_saved = std::min(kept, static_cast<std::size_t>(rows_));
-        const std::size_t sb = kept - live_from_saved;
-        count_ = sb + static_cast<std::size_t>(rows_);
-        // Every live row must be valid (the ones not restored below are
-        // blank); the rest of the scrollback fills as it is exposed.
-        arena_.reset(cap_slots_ * static_cast<std::size_t>(cols_),
-                     std::min(count_, cap_slots_) * static_cast<std::size_t>(cols_), blank_);
+        count_ = new_count;
         filled_slots_ = std::min(count_, cap_slots_);
         wrapped_.assign(cap_slots_, false);
         wide_.assign(cap_slots_, 1);
+        attr_.assign(cap_slots_, 0);
+        any_attr_ = false;
         used_.assign(cap_slots_, 0);
         blank_line_.clear();
         head_ = 0;
         for (std::size_t i = 0; i < kept; ++i) {
             Cell *dst = abs_row(i);
-            const Cell *src = keep_scratch_.data() + (drop + i) * ncols;
+            const Cell *src = keep_scratch_.data() + i * ncols;
             std::memcpy(dst, src, static_cast<std::size_t>(cols_) * sizeof(Cell));
-            set_wrapped_abs(i, keep_wrapped_[drop + i]);
-            used_[slot_of(i)] = keep_used_[drop + i];
-            wide_[slot_of(i)] = keep_wide_[drop + i];
+            set_wrapped_abs(i, keep_wrapped_[i]);
+            used_[slot_of(i)] = keep_used_[i];
+            wide_[slot_of(i)] = keep_wide_[i];
+            attr_[slot_of(i)] = keep_attr_[i];
+            if (keep_attr_[i] != 0) any_attr_ = true;
         }
         high_water_ = kept;
+        return drop;
     }
 
     [[nodiscard]] const Cell &blank_cell() const noexcept { return blank_; }
@@ -644,7 +716,7 @@ private:
 
     // The rows rotate_region moved go back to their ring positions: offset
     // r receives the row perm_[r] points at, cycle by cycle through one
-    // scratch row. Cells, used_, wrapped_ and wide_ travel together.
+    // scratch row. Cells, used_, wrapped_, wide_ and attr_ travel together.
     [[gnu::noinline, gnu::cold]] void apply_perm() noexcept {
         perm_on_ = false;   // from here slot_of is plain ring order
         const std::size_t vb = view_base();
@@ -658,6 +730,7 @@ private:
             std::memcpy(scratch_.data(), abs_row(vb + r), width * sizeof(Cell));
             const bool w0 = wrapped_[s0];
             const std::uint8_t wd0 = wide_[s0];
+            const std::uint8_t a0 = attr_[s0];
             const std::size_t u0 = used_[s0];
             std::size_t i = r;
             for (;;) {
@@ -666,12 +739,12 @@ private:
                 const std::size_t si = slot_of(vb + i);
                 if (j == r) {
                     std::memcpy(abs_row(vb + i), scratch_.data(), width * sizeof(Cell));
-                    wrapped_[si] = w0; wide_[si] = wd0; used_[si] = u0;
+                    wrapped_[si] = w0; wide_[si] = wd0; attr_[si] = a0; used_[si] = u0;
                     break;
                 }
                 const std::size_t sj = slot_of(vb + j);
                 std::memcpy(abs_row(vb + i), abs_row(vb + j), width * sizeof(Cell));
-                wrapped_[si] = wrapped_[sj]; wide_[si] = wide_[sj]; used_[si] = used_[sj];
+                wrapped_[si] = wrapped_[sj]; wide_[si] = wide_[sj]; attr_[si] = attr_[sj]; used_[si] = used_[sj];
                 i = j;
             }
         }
@@ -707,6 +780,8 @@ private:
     std::size_t filled_slots_ = 0;     // slots whose cells are valid (>= every slot ever live)
     std::vector<bool> wrapped_{};      // per-slot soft-wrap flag
     std::vector<std::uint8_t> wide_{};         // per-slot: may hold a width-2 glyph (set by the only writer of one)
+    std::vector<std::uint8_t> attr_{};         // per-slot DEC line attribute (Screen::LineAttr)
+    bool any_attr_ = false;                    // see any_attr()
     std::vector<std::size_t> used_{};  // per-slot high-water column (dirty prefix)
     std::vector<Cell> blank_line_{};   // cached blank row for fast blanking
     std::vector<Cell> scratch_{};      // reusable scratch row for apply_perm
@@ -730,6 +805,7 @@ private:
     std::vector<bool> keep_wrapped_{};
     std::vector<std::size_t> keep_used_{};
     std::vector<std::uint8_t> keep_wide_{};
+    std::vector<std::uint8_t> keep_attr_{};
 };
 
 } // namespace toe::term

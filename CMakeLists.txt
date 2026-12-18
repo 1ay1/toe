@@ -122,6 +122,9 @@ option(TOE_BUILD_TOOLS "Build toe_term and toe_dump" ${_toe_top})
 if(TOE_BUILD_TOOLS)
   add_executable(toe_dump tools/toe_dump.cpp)   # portable: bytes in, grid out
   target_link_libraries(toe_dump PRIVATE toe::toe)
+  # toe's side of the differential against a real xterm (tools/xtermdiff)
+  add_executable(toe_xtrace tools/xtermdiff/toe_xtrace.cpp)
+  target_link_libraries(toe_xtrace PRIVATE toe::toe)
   # toe_term drives a child through forkpty (<pty.h>, libutil): ask for that
   # capability itself, not the OS's name (one_os_cmake).
   include(CheckIncludeFileCXX)

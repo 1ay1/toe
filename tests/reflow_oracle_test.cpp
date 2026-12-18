@@ -43,7 +43,12 @@ namespace {
 // on a spacer (where a resize can leave it) blanked the spacer and orphaned
 // its lead -- a half glyph the old digest had folded in. Now the pair goes
 // whole; reverting just that fix reproduces the old digest, 0x41014332788a9920.
-constexpr std::uint64_t kGolden = 0x953d9aaa359e2b9bull;
+//
+// And again: a wide glyph that fills a row now leaves the cursor on the
+// row's last column (its second half), as xterm does and reports with CSI
+// 6n, not on its first half. Only the cursor moved -- reverting just that
+// reproduces the previous digest, 0x953d9aaa359e2b9b.
+constexpr std::uint64_t kGolden = 0x5c72c013f5e6ec23ull;
 
 // std::uniform_int_distribution's output is implementation-defined (libc++
 // and libstdc++ differ), which made the golden digest platform-specific.

@@ -4,8 +4,11 @@
 // conjuncts and combining marks each take ONE cell (or one wide pair), and
 // resetting the mode brings back per-codepoint widths.
 //
-// With TOE_UCD_DIR set (a directory holding GraphemeBreakTest.txt), every
-// case of the Unicode conformance file is checked too.
+// The Unicode conformance file (tests/data/GraphemeBreakTest.txt, vendored)
+// is checked twice: the rules alone (grapheme::State), and the SCREEN -- the
+// clusters the cells actually hold after each case is printed, through every
+// fast path put() takes (ASCII, may_continue, CJK). TOE_UCD_DIR overrides the
+// directory it is read from.
 #include "toe/term/grapheme.hpp"
 #include "toe/term/screen.hpp"
 #include "toe/vt/parser.hpp"
@@ -53,9 +56,9 @@ static void one(const char *name, const std::string &utf8, int width, std::size_
 
 static void conformance(const char *dir) {
     std::ifstream f{std::string{dir} + "/GraphemeBreakTest.txt"};
-    if (!f) { std::printf("(no GraphemeBreakTest.txt in %s: conformance skipped)\n", dir); return; }
+    if (!f) { std::printf("FAIL no GraphemeBreakTest.txt in %s\n", dir); ++fails; return; }
     std::string line;
-    int cases = 0, bad = 0;
+    int cases = 0, bad = 0, screen_cases = 0, screen_bad = 0;
     while (std::getline(f, line)) {
         line = line.substr(0, line.find('#'));
         if (line.find_first_not_of(" \t") == std::string::npos) continue;
@@ -78,10 +81,76 @@ static void conformance(const char *dir) {
             st.feed(cps[i]);
         }
         if (!ok && ++bad <= 5) std::printf("  conformance: %s\n", line.c_str());
-        bad += 0;
+
+        // The same case on a screen. A terminal EXECUTES controls (CR, LF and
+        // the rest of Control) rather than printing them, so a case holding
+        // one isn't about the grid; neither is one that opens with a
+        // codepoint of no width (an Extend, a ZWJ, a SpacingMark or a
+        // Prepend-less zero-width mark at the start of a line has no cell of
+        // its own -- it joins the cell left of the cursor, as
+        // "mark joins the cell left of the cursor" checks).
+        bool printable = !cps.empty() && (codepoint_width(cps[0]) > 0 || grapheme::props(cps[0]).gb == grapheme::Gb::Prepend);
+        for (const char32_t c : cps) {
+            const auto g = grapheme::props(c).gb;
+            if (g == grapheme::Gb::Control || g == grapheme::Gb::CR || g == grapheme::Gb::LF) printable = false;
+        }
+        if (!printable) continue;
+        ++screen_cases;
+        // the expected clusters -- with toe's one departure: a cluster that
+        // starts with a codepoint of no width that isn't a Prepend (a lone
+        // Hangul vowel or final jamo) has no cell of its own and joins the
+        // one before it, text kept (wcwidth counts it 0; a cell would put
+        // every program that counts so one column off). Ghostty drops such
+        // a codepoint outright.
+        std::vector<std::u32string> want;
+        for (std::size_t i = 0; i < cps.size(); ++i) {
+            const bool own = i == 0 || (brk[i] && (codepoint_width(cps[i]) > 0 ||
+                                                   grapheme::props(cps[i]).gb == grapheme::Gb::Prepend));
+            if (own) want.emplace_back();
+            want.back() += cps[i];
+        }
+        Screen s{Extent{200, 2}};
+        std::string utf8 = "\x1b[H";
+        for (const char32_t c : cps) {
+            if (c < 0x80) utf8 += static_cast<char>(c);
+            else if (c < 0x800) { utf8 += static_cast<char>(0xC0 | (c >> 6)); utf8 += static_cast<char>(0x80 | (c & 0x3F)); }
+            else if (c < 0x10000) {
+                utf8 += static_cast<char>(0xE0 | (c >> 12));
+                utf8 += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+                utf8 += static_cast<char>(0x80 | (c & 0x3F));
+            } else {
+                utf8 += static_cast<char>(0xF0 | (c >> 18));
+                utf8 += static_cast<char>(0x80 | ((c >> 12) & 0x3F));
+                utf8 += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+                utf8 += static_cast<char>(0x80 | (c & 0x3F));
+            }
+        }
+        feed(s, utf8);
+        std::vector<std::u32string> got;
+        for (int c = 0; c < 200; ++c) {
+            const Cell &cell = at(s, 0, c);
+            if (cell.width == 0) continue;               // a wide glyph's spacer
+            if (c >= s.cursor().col.get()) break;        // past what was printed
+            std::u32string k(1, cell.cp);
+            const auto m = s.marks_of(cell);
+            k.append(m.begin(), m.end());
+            got.push_back(std::move(k));
+        }
+        if (got != want && ++screen_bad <= 80) {
+            std::printf("  screen: %s\n    got  ", line.c_str());
+            for (const auto &k : got) {
+                std::printf("[");
+                for (const char32_t c : k) std::printf(" %04X", static_cast<unsigned>(c));
+                std::printf(" ]");
+            }
+            std::printf("\n");
+        }
     }
-    std::printf("GraphemeBreakTest: %d/%d\n", cases - bad, cases);
+    std::printf("GraphemeBreakTest: %d/%d (rules), %d/%d (screen)\n", cases - bad, cases,
+                screen_cases - screen_bad, screen_cases);
     ck(bad == 0, "UAX #29 conformance");
+    ck(screen_bad == 0, "UAX #29 conformance, as the screen clusters it");
+    ck(screen_cases > 350, "the screen saw every printable case of the corpus");
 }
 
 int main() {
@@ -158,6 +227,7 @@ int main() {
     }
 
     if (const char *dir = std::getenv("TOE_UCD_DIR")) conformance(dir);
+    else conformance(TOE_TEST_DATA);
 
     if (fails == 0) std::printf("grapheme_test: all passed\n");
     return fails == 0 ? 0 : 1;

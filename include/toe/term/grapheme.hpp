@@ -94,6 +94,22 @@ struct State {
     return gb != Gb::Other && gb != Gb::Prepend && gb != Gb::Control && gb != Gb::CR && gb != Gb::LF;
 }
 
+/// may_continue(cp), and whether `cp` is a Prepend (it starts a cluster that
+/// takes whatever follows, GB9b), from one table read: what a run of text
+/// must know of each codepoint before it may write it in bulk.
+struct Lead {
+    bool may_continue;
+    bool prepend;
+};
+[[nodiscard]] inline Lead lead_of(char32_t cp) noexcept {
+    if (cp >= 0x4E00 && cp <= 0x9FFF) return {false, false};
+    const std::uint8_t b = gtab::props_of(cp);
+    const auto gb = static_cast<Gb>(b & 0x0F);
+    if ((b & 0x10) != 0 || ((b >> 5) & 3) == static_cast<std::uint8_t>(InCB::Consonant)) return {true, false};
+    if (gb == Gb::Prepend) return {false, true};
+    return {gb != Gb::Other && gb != Gb::Control && gb != Gb::CR && gb != Gb::LF, false};
+}
+
 /// Does `cp` continue the cluster `base` + `marks`?
 [[nodiscard]] inline bool continues(char32_t base, std::u32string_view marks, char32_t cp) noexcept {
     State s;
@@ -106,8 +122,21 @@ struct State {
 /// emoji's wide picture (2) and VS15 for its narrow text glyph (1), on the
 /// characters that have both forms (and a keycap's digit). The marks never
 /// add width: a family is the 2 cells of its first person, a conjunct the
-/// cells of its first consonant.
+/// cells of its first consonant. A cluster led by Prepend characters is as
+/// wide as what they prefix (U+0600 + a digit: the digit's one cell), and a
+/// lone one -- nothing printed after it yet -- holds the one cell it took.
 [[nodiscard]] inline int cluster_width(char32_t base, std::u32string_view marks) noexcept {
+    if (base >= 0x600 && props(base).gb == Gb::Prepend) {
+        std::size_t i = 0;
+        while (i < marks.size() && props(marks[i]).gb == Gb::Prepend) ++i;
+        if (i == marks.size()) {
+            const int own = codepoint_width(base);
+            return own > 0 ? own : 1;
+        }
+        // the prefixed base: its own width, VS16/VS15 applied by the same rule
+        const int w = cluster_width(marks[i], marks.substr(i + 1));
+        return w > 0 ? w : 1;
+    }
     int w = codepoint_width(base);
     if (w == 0) return 0;
     const Props b = props(base);

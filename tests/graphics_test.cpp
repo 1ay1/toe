@@ -103,6 +103,81 @@ struct Term {
 };
 
 static const char *kPH = "\xF4\x8E\xBB\xAE";   // U+10EEEE
+
+// Pictures ride with their text: wherever a resize puts the line a picture
+// was placed on, the picture goes too. The line is marked with `mark` in its
+// first column; both are compared as absolute rows (history + screen).
+static std::int64_t abs_row_of(const term::Screen &s, char32_t mark) {
+    const std::int64_t total = s.history_rows() + s.size().rows;
+    for (std::int64_t r = 0; r < total; ++r) {
+        const auto cells = s.abs_row_cells(r);
+        if (!cells.empty() && cells[0].cp == mark) return r;
+    }
+    return -1;
+}
+static bool picture_on(const Term &t, char32_t mark, std::uint32_t image_id) {
+    for (const auto &p : t.g().placements())
+        if (p.image_id == image_id) {
+            const std::int64_t at = t.m.screen.history_rows() + p.row;
+            const std::int64_t want = abs_row_of(t.m.screen, mark);
+            if (at != want) std::printf("       picture %u at abs row %lld, its line at %lld\n", image_id,
+                                        static_cast<long long>(at), static_cast<long long>(want));
+            return at == want;
+        }
+    std::printf("       picture %u is gone\n", image_id);
+    return false;
+}
+
+static void pictures_follow_their_lines() {
+    const std::string pix = b64(rgb(8, 32, 9, 9, 9));   // 1 x 2 cells
+    {   // the primary reflows: a long line above re-wraps, the line moves
+        Term t{20, 8};
+        feed(t.m, std::string(30, 'a') + "\r\nM");
+        apc(t.m, "a=T,i=1,f=24,s=8,v=32,C=1,q=2", pix);
+        feed(t.m, "\r\nafter\r\n");
+        expect(picture_on(t, U'M', 1), "placed on its line");
+        t.m.screen.resize(Extent{10, 8});
+        expect(picture_on(t, U'M', 1), "narrower: the line above takes a row more, the picture follows");
+        t.m.screen.resize(Extent{40, 8});
+        expect(picture_on(t, U'M', 1), "wider: the line above takes one row, the picture follows");
+        t.m.screen.resize(Extent{40, 4});
+        expect(picture_on(t, U'M', 1), "shorter: lines go to the history, the picture with them");
+        t.m.screen.resize(Extent{13, 9});
+        expect(picture_on(t, U'M', 1), "narrower and taller at once");
+    }
+    {   // a picture already in the history, and the view scrolled back to it
+        Term t{20, 6};
+        feed(t.m, std::string(45, 'b') + "\r\nH");
+        apc(t.m, "a=T,i=2,f=24,s=8,v=32,C=1,q=2", pix);
+        for (int i = 0; i < 30; ++i) feed(t.m, "\r\nline");
+        t.m.screen.scroll(28);
+        t.m.screen.resize(Extent{11, 6});
+        expect(picture_on(t, U'H', 2), "in the history, scrolled back: a resize keeps it on its line");
+        t.m.screen.resize(Extent{33, 7});
+        expect(picture_on(t, U'H', 2), "...and again, the other way");
+        t.m.screen.set_max_history(5);
+        expect(t.g().placements().empty(), "a smaller scrollback cap takes the pictures on the lines it drops");
+    }
+    {   // resized while the alternate screen is up: the primary reflows when
+        // it comes back, its pictures with it
+        Term t{20, 8};
+        feed(t.m, std::string(30, 'c') + "\r\nP");
+        apc(t.m, "a=T,i=3,f=24,s=8,v=32,C=1,q=2", pix);
+        feed(t.m, "\x1b[?1049h");
+        t.m.screen.resize(Extent{9, 8});
+        feed(t.m, "\x1b[?1049l");
+        expect(picture_on(t, U'P', 3), "resized on the alternate screen: the primary's picture follows its line");
+    }
+    {   // the alternate screen's own pictures, through its crop
+        Term t{20, 8};
+        feed(t.m, "\x1b[?1049h\x1b[6;1HA");
+        apc(t.m, "a=T,i=4,f=24,s=8,v=32,C=1,q=2", pix);
+        t.m.screen.resize(Extent{20, 5});
+        expect(picture_on(t, U'A', 4), "the alternate screen shorter: its picture stays on its row's text");
+        t.m.screen.resize(Extent{14, 9});
+        expect(picture_on(t, U'A', 4), "the alternate screen taller and narrower");
+    }
+}
 static std::string dia(int n) {                // the n-th row/column diacritic
     static const char32_t k[] = {0x0305, 0x030D, 0x030E, 0x0310, 0x0312};
     const char32_t c = k[n];
@@ -363,6 +438,7 @@ int main() {
     }
 
     // ── scrolling, clearing, the alternate screen ──
+    pictures_follow_their_lines();
     {
         Term t;
         feed(t.m, "\x1b[6;1H");

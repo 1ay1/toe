@@ -17,6 +17,11 @@
 
 namespace toe::term {
 
+// The grid's bounds keep every size derived from it in range: a history line
+// (all of history soft-wrapped into one) has a 32-bit length in the log.
+static_assert((std::uint64_t{Screen::kMaxHistory} + Screen::kMaxRows) * Screen::kMaxCols <= 0xFFFF'FFFFu,
+              "a logical line must fit LineLog's 32-bit length");
+
 namespace {
 // A CSI parameter with a default when absent or zero-as-omitted.
 int param_or(std::span<const int> p, std::size_t i, int def) {
@@ -34,7 +39,6 @@ Screen::Screen(Extent size) : size_{fit_size(size)} {
     scroll_right_ = size_.cols - 1;
     lr_margins_ = false;
     ring_.reset(size_.rows, size_.cols, ring_spare(), Cell{});
-    line_attr_.assign(static_cast<std::size_t>(std::max(size_.rows, 0)), LineAttr::normal);
     row_epoch_.assign(static_cast<std::size_t>(std::max(size_.rows, 0)), 0);
     reset_tab_stops();
 }
@@ -47,6 +51,7 @@ void Screen::reset_tab_stops() {
 }
 
 void Screen::set_max_history(std::size_t lines) {
+    lines = std::min(lines, kMaxHistory);
     if (lines == max_history_) return;
     max_history_ = lines;
     // The alt screen has no scrollback, so only the primary ring is re-capped;
@@ -61,6 +66,14 @@ void Screen::set_max_history(std::size_t lines) {
         ring_.resize_keep(size_.rows, size_.cols, ring_spare(), blank_cell());
         // the log holds the OLDEST history: it gives way first
         if (hist_rows() > max_history_) log_.evict_rows(std::min<std::uint64_t>(log_.rows(), hist_rows() - max_history_));
+        // pictures on history rows no longer kept go with them
+        if (!graphics_.empty()) {
+            const auto top = -static_cast<std::int64_t>(hist_rows());
+            graphics_.remap_rows([&](std::int32_t row) -> std::optional<std::int32_t> {
+                if (row < top) return std::nullopt;
+                return row;
+            });
+        }
         if (scroll_offset_ > 0) {
             const std::int64_t dropped = before - static_cast<std::int64_t>(hist_rows());
             scroll_offset_ = static_cast<std::int32_t>(std::clamp<std::int64_t>(
@@ -230,11 +243,20 @@ void Screen::resize(Extent size, std::int64_t keep_from) {
         // same absolute row so scroll position doesn't drift.
         const std::int64_t old_view_base = static_cast<std::int64_t>(ring_.view_base());
         const std::int64_t top_abs = old_view_base - scroll_offset_;
-        ring_.resize_keep(size.rows, size.cols, 0, blank_cell());
+        const auto dropped = static_cast<std::int64_t>(ring_.resize_keep(size.rows, size.cols, 0, blank_cell()));
+        const std::int64_t new_view_base = static_cast<std::int64_t>(ring_.view_base());
         if (scroll_offset_ > 0) {
-            const std::int64_t new_view_base = static_cast<std::int64_t>(ring_.view_base());
             scroll_offset_ = static_cast<std::int32_t>(std::clamp<std::int64_t>(
-                new_view_base - top_abs, 0, static_cast<std::int64_t>(ring_.scrollback())));
+                new_view_base - (top_abs - dropped), 0, static_cast<std::int64_t>(ring_.scrollback())));
+        }
+        // A shorter grid drops its top rows: what was on screen moves up by
+        // that much, and so does what rides on it -- the pictures (dropped
+        // once wholly above the top: this screen has no history) and the
+        // cursor, which stays on its text.
+        const auto shift = static_cast<std::int32_t>(old_view_base - dropped - new_view_base);
+        if (shift != 0) {
+            if (!graphics_.empty()) graphics_.scroll(shift, 0, size.rows - 1, false, 0, cell_w_, cell_h_);
+            cursor_.row = Row{std::max(cursor_.row.get() + shift, 0)};
         }
         size_ = size;
     }
@@ -252,8 +274,8 @@ void Screen::resize(Extent size, std::int64_t keep_from) {
     }
     clamp_cursor();
     row_epoch_.assign(static_cast<std::size_t>(std::max(size_.rows, 0)), 0);
-    line_attr_.assign(static_cast<std::size_t>(std::max(size_.rows, 0)), LineAttr::normal);
-    any_line_attr_ = false;
+    // (Line attributes are the rows': a reflow builds its rows single width,
+    // the alternate screen's crop keeps each row's.)
     stamp_all();
     touch();
 }
@@ -749,6 +771,11 @@ void Screen::apply(const vt::Action &action, Cmds &out) {
             }
         },
         action);
+    // REP repeats the graphic character printed RIGHT before it: any other
+    // control or sequence in between -- REP itself included -- leaves it
+    // nothing to repeat (xterm doparsing: lastchar is reset whenever the
+    // parser returns to ground on anything but a printed character).
+    if (!std::holds_alternative<vt::Print>(action) && !std::holds_alternative<vt::PrintRun>(action)) last_char_ = 0;
     pending_ = nullptr;
 }
 
@@ -772,7 +799,7 @@ void Screen::put_ascii_run(std::string_view ascii) {
     while (i < n) {
         // The general path handles a pending wrap, a non-default charset, or
         // insert mode (each glyph shifts the line).
-        if (wrap_pending_ || charset_g0_ != Charset::Ascii || charset_use_g1_ || insert_mode_) {
+        if (wrap_pending_ || charset_g0_ != Charset::Ascii || charset_use_g1_ || insert_mode_ || prepend_pending_) {
             put(static_cast<char32_t>(ascii[i++]));
             continue;
         }
@@ -841,7 +868,7 @@ void Screen::put_text(std::span<const char32_t> text) {
     std::size_t i = 0;
     const std::size_t n = text.size();
     while (i < n) {
-        if (wrap_pending_ || insert_mode_) {
+        if (wrap_pending_ || insert_mode_ || prepend_pending_) {
             put(text[i++]);
             continue;
         }
@@ -891,20 +918,24 @@ void Screen::put_text(std::span<const char32_t> text) {
                 // loop just wrote, or a cell without marks) the pair decides
                 // here, as join_cluster would -- a Korean flood stays on this
                 // path instead of a put() and a cluster walk per glyph.
-                if (grapheme_clusters_ && cp >= 0x300 && grapheme::may_continue(cp)) {
-                    char32_t base = 0;
-                    if (c > c0) base = text[i - 1];
-                    else if (c0 > 0) {
-                        const Cell *t = &row[c0 - 1];
-                        if (t->width == 0 && c0 > 1) --t;
-                        if (t->width != 0) {
-                            if (t->marks != 0) break;   // a cluster with marks: put() walks it
-                            base = t->cp;
+                if (grapheme_clusters_ && cp >= 0x300) {
+                    const grapheme::Lead lead = grapheme::lead_of(cp);
+                    if (lead.prepend) break;   // put() gives it a cell that takes what follows
+                    if (lead.may_continue) {
+                        char32_t base = 0;
+                        if (c > c0) base = text[i - 1];
+                        else if (c0 > 0) {
+                            const Cell *t = &row[c0 - 1];
+                            if (t->width == 0 && c0 > 1) --t;
+                            if (t->width != 0) {
+                                if (t->marks != 0) break;   // a cluster with marks: put() walks it
+                                base = t->cp;
+                            }
                         }
+                        // (a Hangul syllable after a syllable: never one cluster)
+                        const bool syllables = cp - 0xAC00u < 11172u && base - 0xAC00u < 11172u;
+                        if (base != 0 && !syllables && grapheme::continues(base, {}, cp)) break;
                     }
-                    // (a Hangul syllable after a syllable: never one cluster)
-                    const bool syllables = cp - 0xAC00u < 11172u && base - 0xAC00u < 11172u;
-                    if (base != 0 && !syllables && grapheme::continues(base, {}, cp)) break;
                 }
                 w = char_width(cp);
                 if (w == 0) break;
@@ -1094,6 +1125,8 @@ bool Screen::join_cluster(char32_t cp) {
     if (target.width == 0) return false;
     const std::u32string_view have = marks_of(target);
     if (!grapheme::continues(target.cp, have, cp)) return false;
+    // (a Prepend joining a Prepend: the cluster still takes what follows)
+    if (cp >= 0x600 && grapheme::props(cp).gb == grapheme::Gb::Prepend) prepend_pending_ = true;
     if (have.size() >= kMaxClusterLen) return true;   // part of the cluster, past what a cell keeps
     std::u32string seq{have};
     seq.push_back(cp);
@@ -1114,8 +1147,8 @@ bool Screen::join_cluster(char32_t cp) {
         ring_.note_used(r, col + 2);
         ring_.mark_view_wide(r);
         if (col + 2 > right) {
-            cursor_.col = Col{col};
-            wrap_pending_ = autowrap_;
+            cursor_.col = Col{col + 1};   // on the glyph's second half, as put() leaves a wide one
+            wrap_pending_ = true;
         } else {
             cursor_.col = Col{col + 2};
             wrap_pending_ = false;
@@ -1137,7 +1170,7 @@ void Screen::put(char32_t cp) {
     // index() + ONE stamp(), skipping the general machinery below. This is the
     // hot loop under any flood, so it's worth the special-case.
     if (charset_g0_ == Charset::Ascii && !charset_use_g1_ && !wrap_pending_ && !insert_mode_ &&
-        cp >= 0x20 && cp < 0x7f) {
+        !prepend_pending_ && cp >= 0x20 && cp < 0x7f) {
         const std::int32_t col = cursor_.col.get();
         // ...over a plain narrow cell: half of a wide pair (a lead or its
         // spacer) goes through the general path, which dissolves the pair
@@ -1165,20 +1198,36 @@ void Screen::put(char32_t cp) {
 
     // Mode 2027: a codepoint that continues the last cluster (a mark, VS16,
     // a flag's second indicator, the next emoji of a ZWJ family, a skin
-    // tone, a conjunct's consonant) joins its cell instead of taking cells
-    // of its own.
-    if (grapheme_clusters_ && cp >= 0x300 && grapheme::may_continue(cp) && join_cluster(cp)) return;
+    // tone, a conjunct's consonant -- or anything after a Prepend) joins
+    // its cell instead of taking cells of its own.
+    const bool after_prepend = std::exchange(prepend_pending_, false);
+    if (grapheme_clusters_ && (after_prepend || (cp >= 0x300 && grapheme::may_continue(cp))) && join_cluster(cp)) {
+        last_char_ = char_width(cp) > 0 ? cp : 0;   // REP: what xterm would repeat (nothing, for a mark)
+        return;
+    }
+
+    // A Prepend character (GB9b) STARTS a cluster even with no width of its
+    // own (U+0600 ARABIC NUMBER SIGN, U+06DD END OF AYAH): it takes a cell,
+    // and the base that follows joins it -- the cluster is then as wide as
+    // that base (grapheme::cluster_width), so the row counts what wcwidth
+    // counts for the pair.
+    const bool prepend = grapheme_clusters_ && cp >= 0x600 && grapheme::props(cp).gb == grapheme::Gb::Prepend;
+    if (prepend && w == 0) w = 1;
 
     // Combining / zero-width marks attach to the preceding cell rather than
     // advancing the cursor, so "e" + U+0301 stays one cluster the host can
     // render as é. Dropping them (as we used to) silently mangles any accented
-    // text that arrives decomposed.
+    // text that arrives decomposed. (A zero-width codepoint UAX #29 starts a
+    // cluster with -- a lone Hangul vowel or final jamo, a format character
+    // -- has no cell to start: it joins the cell before it too, text kept.)
     if (w == 0) {
+        last_char_ = 0;   // REP repeats nothing after a mark (xterm: its width is 0)
         attach_mark(cp);
         touch();
         return;
     }
 
+    const bool had_lcf = wrap_pending_;
     if (wrap_pending_) {
         // The autowrap happens NOW, so this is when the row becomes a soft
         // wrap. Recording it when the last column was merely filled was
@@ -1188,10 +1237,30 @@ void Screen::put(char32_t cp) {
         // CRs over it, so every prompt row was flagged and a resize rejoined
         // each prompt with the line below it (seen in hand as indented output
         // after splitting a pane).
-        set_wrapped(cursor_.row.get(), true);
-        cursor_.col = Col{left_bound()};
-        line_feed();
+        // The flag is DEC's Last Column Flag, set whether DECAWM is on or not
+        // (xterm do_wrap): only WITH it does the glyph wrap; without it, it
+        // overwrites the last column. (So turning DECAWM on after a full
+        // line makes the next glyph wrap, as on xterm.)
+        if (autowrap_) {
+            set_wrapped(cursor_.row.get(), true);
+            cursor_.col = Col{left_bound()};
+            line_feed();
+        }
         wrap_pending_ = false;
+    }
+
+    // Past the line's last column -- only a double-width line's half has
+    // one, and DECDWL can leave the cursor beyond it (xterm repaint_line) --
+    // a glyph wraps before it is written, as xterm's dotext does with no
+    // column left; without autowrap it lands on that last column.
+    if (cursor_.col.get() > right_bound()) [[unlikely]] {
+        if (autowrap_) {
+            set_wrapped(cursor_.row.get(), true);
+            cursor_.col = Col{left_bound()};
+            line_feed();
+        } else {
+            cursor_.col = Col{right_bound()};
+        }
     }
 
     // A double-width glyph that won't fit before the right margin wraps to the
@@ -1211,11 +1280,24 @@ void Screen::put(char32_t cp) {
             cursor_.col = Col{left_bound()};
             line_feed();
         } else {
-            // No room and no wrap: overwrite in place as a single cell.
-            clean_wide_at(cursor_.row, cursor_.col.get());
-            at(cursor_.row, cursor_.col) = Cell{cp, pen_, 1, 0, cur_link_};
-            touch();
-            return;
+            // No room and no wrap. The last glyph wins the margin, as on
+            // xterm (dotext, WRAPAROUND off): a wide glyph written right
+            // after another one, in the same run of text, replaces it in its
+            // two cells; after a narrow one, nothing, or a control between
+            // (xterm handles each run of text as one), it is dropped -- what
+            // is there keeps the last column.
+            const std::int32_t c = cursor_.col.get();
+            const Cell *row = ring_.view_row(cursor_.row.get());
+            // the glyph written last: under the cursor if the Last Column
+            // Flag was set (the cursor stays on it), else left of it
+            std::int32_t prev = had_lcf ? c : c - 1;
+            if (prev > 0 && row[prev].width == 0) --prev;           // a wide glyph's second half
+            if (last_char_ == 0 || prev < left_bound() || row[prev].width != 2) {
+                last_char_ = cp;   // (still the last character printed, for REP)
+                touch();
+                return;
+            }
+            cursor_.col = Col{prev};
         }
     }
 
@@ -1264,14 +1346,16 @@ void Screen::put(char32_t cp) {
 
     const int advance = w;
     if (cursor_.col.get() + advance > right_bound()) {
-        if (autowrap_) {
-            // The row is full; it soft-wraps only if another glyph follows
-            // (see the wrap_pending_ branch above, which records it).
-            wrap_pending_ = true;
-        }
+        // The row is full. The cursor goes to its last column -- for a wide
+        // glyph, onto its second half, as xterm leaves it (and reports it:
+        // CSI 6n) -- and it soft-wraps only if another glyph follows (see
+        // the wrap_pending_ branch above, which records it).
+        cursor_.col = Col{cursor_.col.get() + advance - 1};
+        wrap_pending_ = true;   // the Last Column Flag (see the branch above)
     } else {
         cursor_.col += advance;
     }
+    prepend_pending_ = prepend;   // what is printed next joins it
     touch();
 }
 
@@ -1544,9 +1628,12 @@ void Screen::tab() {
         wrap_pending_ = false;
     }
     std::int32_t next = next_tab_stop(cursor_.col.get());
-    const std::int32_t max = lr_margins_ ? scroll_right_ : size_.cols - 1;
+    // xterm TabToNextStop: the bound is the right margin under DECLRMM, else
+    // the line's last column (half the line, double width) -- and the
+    // cursor goes to it even from past it (a TAB never leaves it beyond).
+    const std::int32_t max = lr_margins_ ? scroll_right_ : line_last_col(cursor_.row.get());
     if (next > max) next = max;
-    if (next > cursor_.col.get()) cursor_.col = Col{next};
+    cursor_.col = Col{next};
     touch();
 }
 
@@ -1621,9 +1708,6 @@ void Screen::scroll_up(std::int32_t n) {
     // scrollback above it intact. Done as the zero-copy full-screen scroll,
     // then the rows below the region are put back where they were.
     const bool top_anchored = scroll_top_ == 0 && scroll_bottom_ < size_.rows - 1 && !on_alt_;
-    std::vector<LineAttr> below_attr;
-    if (top_anchored && any_line_attr_ && static_cast<std::int32_t>(line_attr_.size()) == size_.rows)
-        below_attr.assign(line_attr_.begin() + scroll_bottom_ + 1, line_attr_.end());
 
     if (full_screen || top_anchored) {
         // THE zero-copy path. Each scrolled line's storage stays put in the
@@ -1667,15 +1751,9 @@ void Screen::scroll_up(std::int32_t n) {
             scroll_offset_ = std::min(scroll_offset_ + n,
                                       static_cast<std::int32_t>(hist_rows()));
         }
-        // Wrapped flags travel with the row storage inside the ring. line_attr_
-        // tracks the VISIBLE grid by logical row, so it shifts up with content.
-        if (any_line_attr_ && static_cast<std::int32_t>(line_attr_.size()) == size_.rows) {
-            for (std::int32_t r = 0; r + n < size_.rows; ++r)
-                line_attr_[static_cast<std::size_t>(r)] =
-                    line_attr_[static_cast<std::size_t>(r + n)];
-            for (std::int32_t r = std::max(0, size_.rows - n); r < size_.rows; ++r)
-                line_attr_[static_cast<std::size_t>(r)] = LineAttr::normal;
-        }
+        // Wrapped flags and line attributes travel with the row storage
+        // inside the ring (the rows below a top-anchored region are put back
+        // whole, attributes included, by copy_view_row below).
         if (top_anchored) {
             // The full-screen scroll moved the rows below the region up by n
             // and opened blanks at the very bottom. Put the tail back: each
@@ -1687,11 +1765,6 @@ void Screen::scroll_up(std::int32_t n) {
             const std::int32_t tail = size_.rows - 1 - scroll_bottom_;
             for (std::int32_t t = tail - 1; t >= 0; --t) ring_.copy_view_row(scroll_bottom_ + 1 + t, scroll_bottom_ - n + 1 + t);
             for (std::int32_t r = scroll_bottom_ - n + 1; r <= scroll_bottom_; ++r) ring_.blank_view_row(r, blank);
-            if (!below_attr.empty()) {
-                std::copy(below_attr.begin(), below_attr.end(), line_attr_.begin() + scroll_bottom_ + 1);
-                for (std::int32_t r = scroll_bottom_ - n + 1; r <= scroll_bottom_; ++r)
-                    line_attr_[static_cast<std::size_t>(r)] = LineAttr::normal;
-            }
         }
         // Rows below a top-anchored region were put back as they were: not
         // changed (zero's bar lives there -- stamping it redrew the bar after
@@ -1883,6 +1956,7 @@ void Screen::insert_lines(std::int32_t n) {
             for (std::int32_t c = l; c <= r; ++c) at(Row{row}, Col{c}) = blank_cell();
         heal_edges(top, scroll_bottom_, l, r);
         cursor_.col = Col{l};
+        wrap_pending_ = false;
         stamp_range(top, scroll_bottom_);
         touch();
         return;
@@ -1893,6 +1967,7 @@ void Screen::insert_lines(std::int32_t n) {
     for (std::int32_t r = top; r < top + n; ++r)
         ring_.blank_view_row(r, blank_cell());
     cursor_.col = Col{margin_left()};
+    wrap_pending_ = false;   // xterm InsertLine: ResetWrap
     stamp_range(top, scroll_bottom_);
     touch();
 }
@@ -1908,6 +1983,7 @@ std::int32_t Screen::collapse_blank_rows(std::int64_t from, std::int64_t to) {
             if (!row[c].blank()) return 0;
     }
     const Pos saved = cursor_;
+    const bool saved_wrap = wrap_pending_;
     const std::int32_t top = scroll_top_, bottom = scroll_bottom_;
     const bool lr = lr_margins_;
     scroll_top_ = 0; scroll_bottom_ = size_.rows - 1; lr_margins_ = false;
@@ -1915,6 +1991,7 @@ std::int32_t Screen::collapse_blank_rows(std::int64_t from, std::int64_t to) {
     delete_lines(r1 - r0);
     scroll_top_ = top; scroll_bottom_ = bottom; lr_margins_ = lr;
     cursor_ = saved;
+    wrap_pending_ = saved_wrap;   // a host's tidy-up, not the program's DL
     cursor_.row = Row{saved.row.get() - (r1 - r0)};
     return r1 - r0;
 }
@@ -1936,6 +2013,7 @@ void Screen::delete_lines(std::int32_t n) {
             for (std::int32_t c = l; c <= r; ++c) at(Row{row}, Col{c}) = blank_cell();
         heal_edges(top, scroll_bottom_, l, r);
         cursor_.col = Col{l};
+        wrap_pending_ = false;
         stamp_range(top, scroll_bottom_);
         touch();
         return;
@@ -1945,6 +2023,7 @@ void Screen::delete_lines(std::int32_t n) {
     for (std::int32_t r = scroll_bottom_ - n + 1; r <= scroll_bottom_; ++r)
         ring_.blank_view_row(r, blank_cell());
     cursor_.col = Col{margin_left()};
+    wrap_pending_ = false;   // xterm DeleteLine: ResetWrap
     stamp_range(top, scroll_bottom_);
     touch();
 }
@@ -1962,6 +2041,10 @@ void Screen::insert_chars_at(std::int32_t r, std::int32_t start, std::int32_t n)
     stamp(r);
     for (std::int32_t c = right; c >= start + n; --c) copy_cell(r, c, r, c - n);
     for (std::int32_t c = start; c < start + n; ++c) at(Row{r}, Col{c}) = blank_cell();
+    // A wide glyph shifted onto the margin's last column left its second
+    // half past it: it can't be drawn whole, so it goes (xterm
+    // ScrnInsertChar); heal_wide would keep it there as a legal lone lead.
+    if (Cell *row = ring_.view_row(r); row[right].width == 2) row[right] = blank_cell();
     heal_wide(r, start - 1, right + 2);
     touch();
 }
@@ -2043,29 +2126,32 @@ void Screen::cursor_back_tab(std::int32_t n) {
 }
 
 void Screen::set_scroll_region(int top, int bottom) {
-    // DECSTBM params are 1-based; 0/absent means the extremes.
+    // DECSTBM (xterm CASE_DECSTBM): 1-based; 0/absent means the extremes,
+    // and a bottom past the screen is the screen's last line. A region of
+    // fewer than two lines is refused (nothing changes, the cursor stays).
     const int t = (top <= 0) ? 1 : top;
-    const int b = (bottom <= 0) ? size_.rows : bottom;
-    if (t < b && b <= size_.rows) {
+    const int b = (bottom <= 0 || bottom > size_.rows) ? size_.rows : bottom;
+    if (t < b) {
         scroll_top_ = t - 1;
         scroll_bottom_ = b - 1;
-        // DECSTBM homes the cursor.
-        cursor_ = Pos{Row{0}, Col{0}};
+        // Home -- the HOME POSITION, which DECOM makes the region's top-left
+        // (DEC STD 070, xterm CursorSet(0, 0, flags), Ghostty, Alacritty) --
+        // and a pending wrap is cancelled.
+        cursor_set(0, 0);
         touch();
     }
 }
 
 void Screen::set_lr_margins(int left, int right) {
-    // DECSLRM params are 1-based; 0/absent means the extreme columns.
+    // DECSLRM (xterm CASE_ANSI_SC under DECLRMM): as DECSTBM, by columns.
     const int l = (left <= 0) ? 1 : left;
-    const int r = (right <= 0) ? size_.cols : right;
-    if (l < r && r <= size_.cols) {
+    const int r = (right <= 0 || right > size_.cols) ? size_.cols : right;
+    if (l < r) {
         scroll_left_ = l - 1;
         scroll_right_ = r - 1;
-        // "DECSLRM moves the cursor to column 1, line 1 of the page" (VT510
-        // manual) — the PAGE origin, not the margin corner.
-        cursor_ = Pos{Row{0}, Col{0}};
-        wrap_pending_ = false;
+        // Home, as DECSTBM: the margin corner under DECOM (xterm
+        // CursorSet(0, 0, flags)); a pending wrap is cancelled.
+        cursor_set(0, 0);
         touch();
     }
 }
@@ -2128,6 +2214,7 @@ void Screen::set_private_mode(int mode, bool set) {
         scroll_left_ = 0;
         scroll_right_ = size_.cols - 1;
         lr_margins_ = false;
+        reset_line_attrs();   // xterm set_column_mode: single width again
         if (!decncsm_) erase_in_display(2);
         cursor_ = Pos{};
         wrap_pending_ = false;
@@ -2142,9 +2229,10 @@ void Screen::set_private_mode(int mode, bool set) {
         origin_mode_ = set;
         cursor_set(0, 0);
         break;
-    case 7: // DECAWM — autowrap at right margin.
+    case 7: // DECAWM — autowrap at right margin. (The Last Column Flag
+            // stays: xterm's do_wrap outlives DECAWM, so a line filled with
+            // it off wraps if it is turned back on before the next glyph.)
         autowrap_ = set;
-        if (!set) wrap_pending_ = false;
         break;
     case 9: mouse_mode_ = set ? MouseMode::x10 : MouseMode::off; break; // X10 mouse
     case 12: cursor_blink_esc_ = set; break;  // att610 cursor blink
@@ -2156,8 +2244,11 @@ void Screen::set_private_mode(int mode, bool set) {
     case 66: app_keypad_ = set; break;        // DECNKM == DECKPAM/DECKPNM
     case 67: decbkm_ = set; break;            // DECBKM backarrow sends BS
     case 69: // DECLRMM (DECVSSM) — enable/disable left+right margins.
+        // Setting it makes every line single width (DEC STD 070, xterm
+        // set_left_right_margin_mode); resetting it drops the margins.
         lr_margins_ = set;
-        if (!set) { scroll_left_ = 0; scroll_right_ = size_.cols - 1; }
+        if (set) reset_line_attrs();
+        else { scroll_left_ = 0; scroll_right_ = size_.cols - 1; }
         break;
     case 95: if (decscl_level_ >= 5) decncsm_ = set; break; // DECNCSM (VT510)
     case 1000: mouse_mode_ = set ? MouseMode::normal : MouseMode::off; break;
@@ -2180,9 +2271,14 @@ void Screen::set_private_mode(int mode, bool set) {
             if (mode == 1049) save_cursor();
             if (!on_alt_) enter_alt_screen();
             if (mode == 1049) erase_in_display(2);
-        } else if (on_alt_) {
-            if (mode == 1047) erase_in_display(2);
-            leave_alt_screen();
+        } else {
+            if (on_alt_) {
+                if (mode == 1047) erase_in_display(2);
+                leave_alt_screen();
+            }
+            // xterm: 1049 reset is FromAlternate (nothing on the primary),
+            // then CursorRestore -- always, so the cursor goes where DECSC
+            // left it, or home.
             if (mode == 1049) restore_cursor();
         }
         break;
@@ -2627,7 +2723,7 @@ void Screen::soft_reset() {
     lr_margins_ = false;
     kitty_stack_[on_alt_ ? 1 : 0].assign(1, 0);
     modify_other_keys_ = 0;
-    wrap_pending_ = false;
+    // (a pending wrap stays: xterm's soft reset leaves do_wrap as it is)
     save_cursor();
     saved_[on_alt_ ? 1 : 0].pos = Pos{};
     touch();
@@ -2844,8 +2940,8 @@ void Screen::move_cursor_horiz(std::int32_t delta) {
     if (lr_margins_) {
         max = scroll_right_;
         if (c > max) max = size_.cols - 1;
-    } else if (line_attr(cursor_.row.get()) != LineAttr::normal) {
-        max = size_.cols / 2 - 1;  // double-width line
+    } else if (grid_line_attr(cursor_.row.get()) != LineAttr::normal) {
+        max = line_last_col(cursor_.row.get());  // double-width line (xterm LineMaxCol)
     }
     cursor_.col = Col{std::clamp(c + delta, 0, max)};
     wrap_pending_ = false;
@@ -2931,7 +3027,7 @@ void Screen::erase_in_line(int mode, bool selective) {
         break;
     default: return;
     }
-    wrap_pending_ = false;
+    wrap_pending_ = false;   // xterm ClearInLine2: ResetWrap, every mode
     touch();
 }
 
@@ -2948,12 +3044,14 @@ void Screen::erase_in_display(int mode, bool selective) {
         for (std::int32_t rr = cursor_.row.get() + 1; rr < size_.rows; ++rr) {
             erase_span(rr, 0, size_.cols, g);
             ring_.set_view_wrapped(rr, false);
+            if (fast) ring_.set_view_attr(rr, 0);   // a cleared row is single width (xterm ClearBufRows)
         }
         break;
     case 1: // start of screen to cursor
         for (std::int32_t rr = 0; rr < cursor_.row.get(); ++rr) {
             erase_span(rr, 0, size_.cols, g);
             ring_.set_view_wrapped(rr, false);
+            if (fast) ring_.set_view_attr(rr, 0);
         }
         erase_in_line(1, selective);
         break;
@@ -3061,9 +3159,23 @@ void Screen::csi(const vt::CsiDispatch &d) {
     switch (d.final) {
     case 'b': { // REP — repeat the last printed char Ps times
         if (last_char_ != 0) {
-            int n = param_or(p, 0, 1);
-            n = std::clamp(n, 0, size_.rows * size_.cols);
-            for (int i = 0; i < n; ++i) put(last_char_);
+            long long n = param_or(p, 0, 1);
+            // Bounded work (CSI 65535 b is five bytes), the exact screen: once
+            // the region has been filled, every further line's worth of the
+            // glyph scrolls in a line identical to the rest, so a count past
+            // that is cut by whole lines -- what is left is congruent to it,
+            // and the screen and cursor end where the full count leaves them
+            // (only identical lines of scrollback are spared). Without
+            // autowrap, a line's worth is all that can matter.
+            const long long w = std::max(1, char_width(last_char_));
+            const long long width = lr_margins_ ? scroll_right_ - scroll_left_ + 1 : line_last_col(cursor_.row.get()) + 1;
+            const long long per_line = std::max(1LL, width / w);
+            // (fill: the region filled, plus the first line, which may start
+            // anywhere -- left of the margins, it runs to the right one)
+            const long long fill = static_cast<long long>(size_.rows + 1) * per_line + size_.cols;
+            if (!autowrap_) n = std::min(n, per_line + 1);
+            else if (n > 2 * fill) n = fill + (n - fill) % per_line;
+            for (long long i = 0; i < n; ++i) put(last_char_);
         }
         break;
     }
@@ -3285,6 +3397,10 @@ void Screen::csi(const vt::CsiDispatch &d) {
         if (d.private_marker && d.marker == '>') { // XTRMTITLE
             for (int m : p) set_title_mode(m, false);
         } else if (!d.private_marker && d.intermediates.empty()) {
+            // xterm CASE_TRACK_MOUSE: a single non-zero parameter (or none)
+            // is SD; a zero, or several, is highlight mouse tracking (not
+            // done here) -- never a scroll
+            if (p.size() > 1 || (!p.empty() && p[0] == 0 && (d.omitted & 1u) == 0)) break;
             scroll_down(param_or(p, 0, 1)); // SD
         }
         break;
@@ -3640,7 +3756,7 @@ void Screen::esc(const vt::EscDispatch &d) {
             modify_other_keys_ = 0;
             cursor_style_ = {};        // reset cursor shape
             if (!color_edits_.empty()) reset_entire_palette();
-            std::fill(line_attr_.begin(), line_attr_.end(), LineAttr::normal);
+            reset_line_attrs();
             if (!graphics_.empty() || graphics_.has_images()) graphics_.clear();
             if (!alt_graphics_.empty() || alt_graphics_.has_images()) alt_graphics_.clear();
             decsdm_ = false;
@@ -3720,7 +3836,7 @@ void Screen::esc(const vt::EscDispatch &d) {
             for (std::int32_t row = 0; row < size_.rows; ++row)
                 for (std::int32_t col = 0; col < size_.cols; ++col)
                     at(Row{row}, Col{col}) = Cell{U'E', Pen{}, 1, 0, 0};
-            std::fill(line_attr_.begin(), line_attr_.end(), LineAttr::normal);
+            reset_line_attrs();
             cursor_ = Pos{};
             stamp_all();
             touch();
@@ -3737,18 +3853,38 @@ Screen::LineAttr Screen::line_attr(std::int32_t vrow) const noexcept {
         if (live_row < 0) return LineAttr::normal;
         vrow = live_row;
     }
-    if (vrow >= 0 && vrow < static_cast<std::int32_t>(line_attr_.size()))
-        return line_attr_[static_cast<std::size_t>(vrow)];
-    return LineAttr::normal;
+    return grid_line_attr(vrow);
 }
 
+Screen::LineAttr Screen::grid_line_attr(std::int32_t row) const noexcept {
+    if (row < 0 || row >= size_.rows || row >= ring_.rows()) return LineAttr::normal;
+    return static_cast<LineAttr>(ring_.view_attr(row));
+}
+
+// DECDHL / DECSWL / DECDWL (xterm repaint_line): ignored while DECLRMM is
+// on (DEC STD 070: double-size lines and left/right margins exclude each
+// other). A line made double keeps the cursor in its visible half.
 void Screen::set_line_attr(std::int32_t row, LineAttr a) {
-    if (row >= 0 && row < static_cast<std::int32_t>(line_attr_.size())) {
-        if (line_attr_[static_cast<std::size_t>(row)] != a) {
-            line_attr_[static_cast<std::size_t>(row)] = a;
-            if (a != LineAttr::normal) any_line_attr_ = true;
-            stamp(row);
-            touch();
+    if (lr_margins_) return;
+    if (row < 0 || row >= size_.rows) return;
+    if (grid_line_attr(row) == a) return;
+    ring_.set_view_attr(row, static_cast<std::uint8_t>(a));
+    if (a != LineAttr::normal && row == cursor_.row.get())
+        // xterm repaint_line: a cursor past half the width goes to it (cols / 2,
+        // which on an even width is one past the line's last column: the
+        // next glyph wraps)
+        cursor_.col = Col{std::min(cursor_.col.get(), size_.cols / 2)};
+    stamp(row);
+    touch();
+}
+
+// Every row of the active buffer back to single width (xterm
+// xterm_ResetDouble): RIS, DECALN, DECCOLM, DECLRMM set.
+void Screen::reset_line_attrs() {
+    for (std::int32_t r = 0; r < size_.rows && r < ring_.rows(); ++r) {
+        if (ring_.view_attr(r) != 0) {
+            ring_.set_view_attr(r, 0);
+            stamp(r);
         }
     }
 }

@@ -589,9 +589,11 @@ Cmds feed_output(Model &m, std::string_view bytes, std::int64_t now_ms) {
         void operator()(const vt::Action &a) {
             if (const auto *osc = std::get_if<vt::OscDispatch>(&a)) {
                 handle_osc(m, osc->data, out, now_ms, osc->bel);
+                m.screen.note_control();
             } else if (const auto *csi = std::get_if<vt::CsiDispatch>(&a);
                        csi && handle_sbquery_csi(m, *csi, out)) {
                 // DEC 2034 control/query consumed — don't hand it to the Screen.
+                m.screen.note_control();
             } else {
                 m.screen.apply(a, out); // Screen emits its own effects (replies, bell)
                 // A size the program asked for takes effect before the next

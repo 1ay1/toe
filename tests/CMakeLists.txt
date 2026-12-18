@@ -20,12 +20,20 @@ add_executable(screen_test screen_test.cpp)
 target_link_libraries(screen_test PRIVATE toe::toe)
 add_test(NAME screen COMMAND screen_test)
 
+# Where features meet: margins x origin mode x pending wrap, line attributes
+# x the two buffers x scrolling, marks x history x resize, the size bounds.
+add_executable(screen_state_test screen_state_test.cpp)
+target_link_libraries(screen_state_test PRIVATE toe::toe)
+add_test(NAME screen_state COMMAND screen_state_test)
+
 add_executable(widechar_test widechar_test.cpp)
 target_link_libraries(widechar_test PRIVATE toe::toe)
 add_test(NAME widechar COMMAND widechar_test)
 
 add_executable(grapheme_test grapheme_test.cpp)
 target_link_libraries(grapheme_test PRIVATE toe::toe)
+# The UAX #29 conformance corpus (Unicode 17.0.0), vendored: always checked.
+target_compile_definitions(grapheme_test PRIVATE TOE_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data")
 add_test(NAME grapheme COMMAND grapheme_test)
 
 add_executable(utf8_test utf8_test.cpp)

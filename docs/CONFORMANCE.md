@@ -100,7 +100,51 @@ It also found a bug in vte itself: a UTF-8 character split across two
 (`advance_partial_utf8` returns every valid byte it copied as consumed but
 prints only the first character), so the harness feeds vte a byte at a time.
 
-**2c. Coverage-guided fuzzing.** `tests/fuzz` has three libFuzzer targets,
+**2c. Differential screens against a real xterm.**
+`tools/xtermdiff` checks the SCREEN where vtdiff checks the parser. It
+generates random streams of the controls both implement -- cursor motion,
+margins and origin mode, the pending wrap, erase / insert / delete,
+scrolling, tabs, the alternate screens, DECSC/DECRC, rectangles, REP, wide
+glyphs -- plays each on xterm 411 (headless, under a private Xvfb) and on
+toe, and compares the cursor position report and every cell. The cells come
+from each terminal's own account of its screen: one DECRQCRA per cell, with
+the code point in the checksum (XTCHECKSUM 19). A differing case is
+minimised to the tokens that still make it differ.
+
+```sh
+cmake --build build --target toe_xtrace
+python3 tools/xtermdiff/run.py --n 5000 --no-shift   # needs xterm and Xvfb
+```
+
+Found and fixed with it: a full line of a wide glyph left the cursor on the
+glyph's first half (xterm: the last column, as CSI 6n reports); DECAWM off
+threw the Last Column Flag away (a line filled with it off wrapped one glyph
+late when it came back on); REP repeated a character a control had come
+between; DECSTR, IL and DL handled the pending wrap differently from xterm;
+TAB from past the last tab stop of a double-width line; CSI 0 T scrolled
+(it is xterm's mouse tracking); 1049 reset on the primary screen skipped the
+cursor restore; a wide glyph with no room and no autowrap was drawn (xterm
+lets the last glyph win the margin, and drops a wide one after a narrow one).
+
+The differences left are xterm's own, listed in the harness and checked by
+hand: its readback (DECRQCRA, and MC 0 printing) of a line a scroll brought
+in disagrees with what it draws after ICH, DCH or ECH (`--no-shift` leaves
+those out); rectangle corners left out under DECOM; and a wide glyph that
+wraps for want of room, where toe blanks the last column (as Ghostty and
+kitty, and so a resize can tell padding from text) and xterm keeps the old
+cell -- counted apart. Current state, 50,000 cases at 20x6 and 9x4: about 1
+in 2,000 differs, every one so far in xterm's behaviour above.
+
+**2d. State where features meet.** `tests/screen_state_test.cpp` holds what
+the reviews of the screen found between subsystems: DECSTBM and DECSLRM home
+the cursor per DECOM and end a pending wrap; each screen buffer has its own
+DEC line attributes, which move with their lines through every scroll, IL/DL
+and region rotation and are reset by erases, DECALN, RIS, DECCOLM and
+DECLRMM; combining marks survive scrolling, spilling into the line log and
+resizes; the grid, history and arena sizes are bounded and checked. Each of
+its checks failed on toe before the fix it records.
+
+**2e. Coverage-guided fuzzing.** `tests/fuzz` has three libFuzzer targets,
 built with `-DTOE_FUZZ=ON` (clang), everything instrumented and run under
 ASan + UBSan with any UB fatal:
 
@@ -405,3 +449,18 @@ the code and declaring it correct:
 | One ASCII character written over a wide glyph's lead by the single-character fast path (after malformed UTF-8) orphaned its spacer | screen_fuzz invariant |
 | Margin-confined scrolls, IL/DL, DECCRA and DECERA split a wide glyph straddling the box's edge; DECERA's edge cleanup could half-erase a protected glyph | screen_fuzz invariant |
 | reflow_oracle's digest depended on the compiler: two RNG draws as operands of one `+` chain are unsequenced, and gcc and clang drew them in opposite orders | clang + sanitizer build |
+| DECSTBM homed the cursor to the page under DECOM (home is the region's corner) and kept a pending wrap; DECSLRM the same | external review; screen_state |
+| The primary and alternate screens shared one array of DEC line attributes: a double-width line on one showed on the other | external review; screen_state |
+| Line attributes stayed with the screen row, not the line: region scrolls, RI, IL and DL left them behind; erasing a line kept it double; DECLRMM, DECCOLM and the alternate screen's crop didn't reset or keep them | screen_state |
+| A line made double width didn't bound text or TAB to its half: text ran on past the visible half | screen_state; xtermdiff |
+| A Prepend character (U+0600, U+06DD) took no cell, so it joined the cluster BEFORE it instead of the one after (UAX #29 GB9b) | GraphemeBreakTest, through the screen |
+| A resize of the alternate screen that dropped rows left its pictures where the rows had been | graphics_test |
+| Lowering the scrollback cap kept pictures on the history it dropped | graphics_test |
+| Sizes derived from the grid weren't bounded (any host size was accepted) and arena arithmetic could wrap on 32-bit | external review |
+| A full line of a wide glyph left the cursor on its first half (CSI 6n reported it a column short) | xtermdiff |
+| DECAWM off dropped the Last Column Flag; IL and DL kept it; DECSTR dropped it | xtermdiff |
+| REP repeated a character a control had come between | xtermdiff |
+| CSI 0 T scrolled down (xterm: highlight mouse tracking) | xtermdiff |
+| 1049 reset on the primary screen didn't restore the cursor | xtermdiff |
+| A wide glyph with no room and no autowrap overwrote the last column as a narrow one | xtermdiff |
+| The alternate screen's crop to a narrower width (or back wider) left a wide glyph's lead without its spacer | screen_fuzz invariant |

@@ -41,8 +41,20 @@ public:
     /// asking for less (a pane dragged to a sliver) gets this; at one column
     /// a wide glyph has nowhere to go and reflow can't keep it whole.
     static constexpr std::int32_t kMinCols = 2;
+    /// The largest grid. A host can ask for any size, so the screen bounds
+    /// it: 4096 columns is a 16k-pixel-wide window at a 4-pixel font, past
+    /// any real display. The bound is what makes every size computed from
+    /// the grid fit its type: a logical line of history spans at most
+    /// (kMaxHistory + kMaxRows) rows of kMaxCols cells, which must fit the
+    /// log's 32-bit line length (static_assert below), and a row index fits
+    /// a 16-bit protocol field (SGR mouse, DECRQCRA).
+    static constexpr std::int32_t kMaxCols = 4096;
+    static constexpr std::int32_t kMaxRows = 4096;
+    /// The largest scrollback, in lines (set_max_history clamps to it).
+    static constexpr std::size_t kMaxHistory = 1'000'000;
     [[nodiscard]] static constexpr Extent fit_size(Extent s) noexcept {
-        return Extent{s.cols < kMinCols ? kMinCols : s.cols, s.rows < 1 ? 1 : s.rows};
+        return Extent{s.cols < kMinCols ? kMinCols : s.cols > kMaxCols ? kMaxCols : s.cols,
+                      s.rows < 1 ? 1 : s.rows > kMaxRows ? kMaxRows : s.rows};
     }
 
     // Resize the grid, preserving overlapping content (top-left anchored).
@@ -201,8 +213,11 @@ public:
     // --- DEC line attributes (ESC # 3/4/5/6) -------------------------------
     // Per-row rendition: normal, double-width, or the top/bottom half of a
     // double-height line. The renderer scales the row's glyphs accordingly.
+    // line_attr() takes a VIEWPORT row (history rows read as normal);
+    // grid_line_attr() a grid row, as the cursor addresses them.
     enum class LineAttr : std::uint8_t { normal, double_width, double_top, double_bottom };
     [[nodiscard]] LineAttr line_attr(std::int32_t vrow) const noexcept;
+    [[nodiscard]] LineAttr grid_line_attr(std::int32_t row) const noexcept;
     void set_line_attr(std::int32_t row, LineAttr a);
 
     // --- Kitty keyboard protocol -------------------------------------------
@@ -493,8 +508,12 @@ public:
     void apply_control(std::uint8_t c0, Cmds &out) {
         pending_ = &out;
         execute(c0);
+        last_char_ = 0;   // REP: a control in between leaves nothing to repeat
         pending_ = nullptr;
     }
+    /// A sequence the Model handled without the Screen (OSC, DEC 2034): it
+    /// still comes between a character and a REP.
+    void note_control() noexcept { last_char_ = 0; }
 
     // Convenience for tests / simple call sites: apply and return the effects.
     [[nodiscard]] Cmds apply(const vt::Action &action) {
@@ -658,6 +677,7 @@ private:
     [[nodiscard]] std::int32_t prev_tab_stop(std::int32_t col) const noexcept;
     void set_scroll_region(int top, int bottom); // DECSTBM
     void set_lr_margins(int left, int right);     // DECSLRM
+    void reset_line_attrs();                      // every row single width (xterm_ResetDouble)
     // The active right/left column bound: the margin when DECLRMM is on AND
     // the cursor is inside the margins, else the screen edge.
     //
@@ -675,7 +695,15 @@ private:
         return lr_margins_ ? scroll_left_ : 0;
     }
     [[nodiscard]] std::int32_t right_bound() const noexcept {
-        return (lr_margins_ && cursor_.col.get() <= scroll_right_) ? scroll_right_ : size_.cols - 1;
+        const std::int32_t r = (lr_margins_ && cursor_.col.get() <= scroll_right_) ? scroll_right_ : size_.cols - 1;
+        if (!ring_.any_attr()) [[likely]] return r;   // no double-size line anywhere
+        return std::min(r, line_last_col(cursor_.row.get()));
+    }
+    // The last column text reaches on grid row `row`: half the line on a
+    // double-width or double-height one (xterm LineMaxCol: max_col / 2).
+    [[nodiscard]] std::int32_t line_last_col(std::int32_t row) const noexcept {
+        if (!ring_.any_attr() || row < 0 || row >= size_.rows || ring_.view_attr(row) == 0) return size_.cols - 1;
+        return (size_.cols - 1) / 2;
     }
     // Is the cursor's column inside the left/right margins? False whenever
     // DECLRMM is off, in which case the margins don't exist.
@@ -938,8 +966,8 @@ private:
     char32_t last_char_{0}; // last printed codepoint, for REP (CSI b)
     std::string preedit_{};       // IME composition string (empty = none)
     int preedit_cursor_{-1};      // caret position within preedit, in cells
-    // Per logical row DEC line attribute (ESC # 3/4/5/6). Sized to rows.
-    std::vector<LineAttr> line_attr_{};
+    // (DEC line attributes, ESC # 3/4/5/6, are per row in the ring: they
+    // move with their row and belong to its buffer. See RowRing::attr_abs.)
     // Kitty keyboard flag stack; back() is active. Never empty (base = 0).
     // The kitty keyboard flags: a stack per screen (main, alternate), as the
     // protocol requires -- an editor's flags on the alternate screen never
@@ -984,6 +1012,12 @@ private:
     // cluster's first character asks (VS16/VS15 aside). Off: every
     // codepoint with a width takes its own cells, as wcwidth() counts them.
     bool grapheme_clusters_{true};
+    // The last cluster written ends in a Prepend character (UAX #29 GB9b:
+    // an Arabic number sign, an end-of-ayah mark): whatever is printed next
+    // joins it, so the next put() goes the general way, past the fast paths
+    // that know no cluster can take a plain letter. Conservative: put()
+    // clears it and join_cluster decides from the cell itself.
+    bool prepend_pending_{false};
 
     // Intern a mark sequence, returning its 1-based index (0 if the table is
     // full).
@@ -1150,8 +1184,7 @@ private:
     mutable std::vector<LogRowCache> log_cache_{};
     [[nodiscard]] const LogRowCache &log_row(std::int64_t abs) const noexcept;
 
-    // (scrollback + soft-wrap flags now live in ring_)
-    bool any_line_attr_ = false; // fast-skip flag: any non-normal line_attr_?
+    // (scrollback, soft-wrap flags and DEC line attributes live in ring_)
     std::int32_t scroll_offset_{0};                 // rows scrolled into history
     std::size_t max_history_{10000};                // ring-buffer cap
     std::uint64_t pushed_rows_{0};                  // see pushed_rows()

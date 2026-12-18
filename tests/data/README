@@ -1,0 +1,9 @@
+GraphemeBreakTest.txt is the Unicode Character Database's grapheme cluster
+conformance file, Unicode 17.0.0, unmodified:
+https://www.unicode.org/Public/17.0.0/ucd/auxiliary/GraphemeBreakTest.txt
+
+It is distributed under the Unicode License v3
+(https://www.unicode.org/license.txt). Copyright © 1991-2025 Unicode, Inc.
+
+tests/grapheme_test.cpp checks every case in it twice: against the cluster
+rules alone, and as the screen clusters the cells it prints.
