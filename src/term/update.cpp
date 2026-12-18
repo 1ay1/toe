@@ -636,7 +636,9 @@ Cmds feed_output(Model &m, std::string_view bytes, std::int64_t now_ms) {
 
 void resize(Model &m, Extent size) {
     auto &s = m.screen;
-    if (size == s.size() || size.cols <= 0 || size.rows <= 0) return;
+    if (size.cols <= 0 || size.rows <= 0) return;
+    size = Screen::fit_size(size);   // what the grid will really be (two columns at least)
+    if (size == s.size()) return;
     // Protect the prompt being edited: when shell integration says the cursor
     // is at a prompt (A/B seen, no C yet), its rows are cropped, not rewrapped
     // -- the shell erases and repaints them on SIGWINCH by row count.

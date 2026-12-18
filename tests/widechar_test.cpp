@@ -67,6 +67,38 @@ static void width_table_checks() {
 int main() {
     width_table_checks();
 
+    // Erases, inserts and deletes that cut a wide glyph take it whole: no
+    // half glyph (a lead without its spacer, a spacer without its lead) is
+    // ever left on a row. Found by screen_fuzz: EL from a spacer kept the lead.
+    {
+        const auto whole = [](const Screen &s, const char *name) {
+            const auto row = s.row(Row{0});
+            bool ok = true;
+            for (std::size_t c = 0; c < row.size(); ++c) {
+                if (row[c].width == 2 && c + 1 < row.size()) ok = ok && row[c + 1].width == 0;
+                if (row[c].width == 0) ok = ok && c > 0 && row[c - 1].width == 2;
+            }
+            ck(ok, name);
+        };
+        const struct { const char *in, *name; } cases[] = {
+            {"\xe4\xb8\xad\b\x1b[K", "EL 0 from a spacer takes its lead"},
+            {"\xe4\xb8\xad\b\x1b[1K", "EL 1 to a spacer takes the glyph"},
+            {"ab\xe4\xb8\xad\x1b[1;3H\x1b[1K", "EL 1 ending on a lead takes its spacer"},
+            {"\xe4\xb8\xad\b\x1b[X", "ECH on a spacer takes its lead"},
+            {"a\xe4\xb8\xad\x1b[1;2H\x1b[X", "ECH 1 on a lead takes its spacer"},
+            {"\xe4\xb8\xad\b\x1b[2@", "ICH at a spacer splits nothing"},
+            {"\xe4\xb8\xad\b\x1b[P", "DCH at a spacer leaves no lone lead"},
+            {"a\xe4\xb8\xad\x1b[1;1H\x1b[2P", "DCH that eats a lead leaves no lone spacer"},
+            {"\x1b[1;9H\xe4\xb8\xad\x1b[1;1H\x1b[2@", "ICH pushing a glyph off the right edge leaves no lone lead"},
+        };
+        for (const auto &t : cases) {
+            Screen s{Extent{10, 2}};
+            vt::Parser p;
+            feed(s, p, t.in);
+            whole(s, t.name);
+        }
+    }
+
     const std::string CSI = "\x1b[";
 
     // 1) A wide char lays down lead(width2)+spacer(width0).

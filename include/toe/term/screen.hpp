@@ -36,6 +36,15 @@ class Screen {
 public:
     explicit Screen(Extent size);
 
+    /// The smallest grid: two columns -- the room a double-width glyph needs
+    /// (Alacritty's MIN_COLUMNS, for the same reason) -- and one row. A host
+    /// asking for less (a pane dragged to a sliver) gets this; at one column
+    /// a wide glyph has nowhere to go and reflow can't keep it whole.
+    static constexpr std::int32_t kMinCols = 2;
+    [[nodiscard]] static constexpr Extent fit_size(Extent s) noexcept {
+        return Extent{s.cols < kMinCols ? kMinCols : s.cols, s.rows < 1 ? 1 : s.rows};
+    }
+
     // Resize the grid, preserving overlapping content (top-left anchored).
     void resize(Extent size);
     // Resize, protecting the shell's prompt: live rows from absolute row
@@ -587,6 +596,8 @@ private:
     // a gap or a stale half-glyph. Cheap: touches at most one neighbour, only
     // when the target is actually part of a pair.
     void clean_wide_at(Row r, std::int32_t c) noexcept;
+    void heal_wide(std::int32_t r, std::int32_t c0, std::int32_t c1) noexcept;
+    void heal_edges(std::int32_t top, std::int32_t bottom, std::int32_t l, std::int32_t r) noexcept;
 
     // --- primitive operations the Actions decompose into ---
     void put(char32_t cp);

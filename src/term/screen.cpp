@@ -27,7 +27,7 @@ int param_raw(std::span<const int> p, std::size_t i, int def) {
 }
 } // namespace
 
-Screen::Screen(Extent size) : size_{size} {
+Screen::Screen(Extent size) : size_{fit_size(size)} {
     scroll_top_ = 0;
     scroll_bottom_ = size_.rows - 1;
     scroll_left_ = 0;
@@ -206,10 +206,9 @@ void Screen::scroll_to_abs_row(std::int64_t abs_row, std::int32_t margin) {
 void Screen::resize(Extent size) { resize(size, -1); }
 
 void Screen::resize(Extent size, std::int64_t keep_from) {
+    size = fit_size(size);
     ring_.normalize();   // a region scroll's rotated rows back in ring order (rowring.hpp)
-    if (size == size_ || size.cols <= 0 || size.rows <= 0) {
-        if (size == size_) return;
-    }
+    if (size == size_) return;
     reflow_map_.clear();
     resize_keep_from_ = keep_from;
 
@@ -1140,7 +1139,9 @@ void Screen::put(char32_t cp) {
     if (charset_g0_ == Charset::Ascii && !charset_use_g1_ && !wrap_pending_ && !insert_mode_ &&
         cp >= 0x20 && cp < 0x7f) {
         const std::int32_t col = cursor_.col.get();
-        if (col < right_bound()) {
+        // ...over a plain narrow cell: half of a wide pair (a lead or its
+        // spacer) goes through the general path, which dissolves the pair
+        if (col < right_bound() && cell_ptr(cursor_.row, cursor_.col)->width == 1) {
             // Room to write and advance without wrapping.
             const std::int32_t r = cursor_.row.get();
             stamp(r);
@@ -1155,7 +1156,12 @@ void Screen::put(char32_t cp) {
     }
 
     cp = map_charset(cp); // VT100 line-drawing charset, if active
-    const int w = char_width(cp);
+    int w = char_width(cp);
+    // A line one cell wide (a one-column pane) has room for a double-width
+    // glyph nowhere, and wrapping can't make any: it takes the one cell, as
+    // it does below when there's no room and no wrap. (It used to wrap to
+    // the same column and write its spacer past the end of the row.)
+    if (w == 2 && right_bound() <= left_bound()) w = 1;
 
     // Mode 2027: a codepoint that continues the last cluster (a mark, VS16,
     // a flag's second indicator, the next emoji of a ZWJ family, a skin
@@ -1197,12 +1203,16 @@ void Screen::put(char32_t cp) {
             // without the flag reflow treated it as hard-terminated, so
             // rewrapping split the logical line and injected the unusable
             // padding column into the middle of it.
+            // the cell blanked may be half of a wide pair (the cursor on a
+            // spacer): the pair goes whole
+            clean_wide_at(cursor_.row, cursor_.col.get());
             at(cursor_.row, cursor_.col) = Cell{};
             set_wrapped(cursor_.row.get(), true);
             cursor_.col = Col{left_bound()};
             line_feed();
         } else {
             // No room and no wrap: overwrite in place as a single cell.
+            clean_wide_at(cursor_.row, cursor_.col.get());
             at(cursor_.row, cursor_.col) = Cell{cp, pen_, 1, 0, cur_link_};
             touch();
             return;
@@ -1212,6 +1222,11 @@ void Screen::put(char32_t cp) {
     // Dissolve any wide pair the target cell(s) belong to before overwriting,
     // so a half-overwritten CJK/emoji never leaves an orphan (gap / stale glyph).
     // A wide write occupies two cells, so clean both.
+    //
+    // The spacer goes at col + 1, which must be on the line: whatever led
+    // here (a wrap, margins, a resize), a wide glyph still without room is
+    // one cell. This is what keeps the write below inside the row.
+    if (w == 2 && cursor_.col.get() + 1 > right_bound()) w = 1;
     {
         const std::int32_t c0 = cursor_.col.get();
         // IRM: make room first, shifting the rest of the line (to the right
@@ -1590,6 +1605,7 @@ void Screen::scroll_up(std::int32_t n) {
                 copy_cell(row, c, row + n, c);
         for (std::int32_t row = scroll_bottom_ - n + 1; row <= scroll_bottom_; ++row)
             for (std::int32_t c = l; c <= r; ++c) at(Row{row}, Col{c}) = blank_cell();
+        heal_edges(scroll_top_, scroll_bottom_, l, r);
         stamp_range(scroll_top_, scroll_bottom_);
         touch();
         return;
@@ -1831,6 +1847,7 @@ void Screen::scroll_down(std::int32_t n) {
                 copy_cell(row, c, row - n, c);
         for (std::int32_t row = scroll_top_; row < scroll_top_ + n; ++row)
             for (std::int32_t c = l; c <= r; ++c) at(Row{row}, Col{c}) = blank_cell();
+        heal_edges(scroll_top_, scroll_bottom_, l, r);
         stamp_range(scroll_top_, scroll_bottom_);
         touch();
         return;
@@ -1864,6 +1881,7 @@ void Screen::insert_lines(std::int32_t n) {
                 copy_cell(row, c, row - n, c);
         for (std::int32_t row = top; row < top + n && row <= scroll_bottom_; ++row)
             for (std::int32_t c = l; c <= r; ++c) at(Row{row}, Col{c}) = blank_cell();
+        heal_edges(top, scroll_bottom_, l, r);
         cursor_.col = Col{l};
         stamp_range(top, scroll_bottom_);
         touch();
@@ -1916,6 +1934,7 @@ void Screen::delete_lines(std::int32_t n) {
                 copy_cell(row, c, row + n, c);
         for (std::int32_t row = scroll_bottom_ - n + 1; row <= scroll_bottom_; ++row)
             for (std::int32_t c = l; c <= r; ++c) at(Row{row}, Col{c}) = blank_cell();
+        heal_edges(top, scroll_bottom_, l, r);
         cursor_.col = Col{l};
         stamp_range(top, scroll_bottom_);
         touch();
@@ -1943,6 +1962,7 @@ void Screen::insert_chars_at(std::int32_t r, std::int32_t start, std::int32_t n)
     stamp(r);
     for (std::int32_t c = right; c >= start + n; --c) copy_cell(r, c, r, c - n);
     for (std::int32_t c = start; c < start + n; ++c) at(Row{r}, Col{c}) = blank_cell();
+    heal_wide(r, start - 1, right + 2);
     touch();
 }
 
@@ -1954,7 +1974,36 @@ void Screen::delete_chars_at(std::int32_t r, std::int32_t start, std::int32_t n)
     stamp(r);
     for (std::int32_t c = start; c <= right - n; ++c) copy_cell(r, c, r, c + n);
     for (std::int32_t c = right - n + 1; c <= right; ++c) at(Row{r}, Col{c}) = blank_cell();
+    heal_wide(r, start - 1, right + 2);
     touch();
+}
+
+// After cells moved along row `r` (ICH, DCH): a wide glyph the move split --
+// a lead whose spacer isn't next to it, a spacer whose lead isn't -- is
+// blanked, so no half glyph is left (a lead in the last column, with no room
+// for its spacer, is the one legal lone lead).
+void Screen::heal_wide(std::int32_t r, std::int32_t c0, std::int32_t c1) noexcept {
+    c0 = std::max(c0, 0);
+    c1 = std::min(c1, size_.cols);
+    Cell *row = ring_.view_row(r);
+    for (std::int32_t c = c0; c < c1; ++c) {
+        const bool lone_spacer = row[c].width == 0 && (c == 0 || row[c - 1].width != 2);
+        const bool lone_lead = row[c].width == 2 && c + 1 < size_.cols && row[c + 1].width != 0;
+        if (lone_spacer || lone_lead) {
+            row[c] = blank_cell();
+            ring_.note_used(r, c + 1);
+        }
+    }
+}
+
+// After the columns [l, r] of rows [top, bottom] moved or were erased on
+// their own (a margin-confined scroll, IL/DL, a rectangle): a wide glyph
+// straddling either edge had one half moved and the other not -- both go.
+void Screen::heal_edges(std::int32_t top, std::int32_t bottom, std::int32_t l, std::int32_t r) noexcept {
+    for (std::int32_t row = std::max(top, 0); row <= bottom && row < size_.rows; ++row) {
+        heal_wide(row, l - 1, l + 1);
+        heal_wide(row, r, r + 2);
+    }
 }
 
 // xterm xtermColScroll: ICH (or DCH, `to_left`) of `n` columns at `at_col`
@@ -2615,14 +2664,15 @@ void Screen::fill_rect(const Rect &rc, char32_t cp, bool erase) {
     pen.attr &= ~(Attr::DecProtect | Attr::IsoProtect);
     for (int row = rc.top; row <= rc.bottom; ++row) {
         stamp(row);
-        clean_wide_at(Row{row}, rc.left);
-        clean_wide_at(Row{row}, rc.right);
         for (int col = rc.left; col <= rc.right; ++col) {
             Cell &c = at(Row{row}, Col{col});
             if (guard != Attr::None && (c.pen.attr & guard) != Attr::None) continue;
             c = Cell{cp, erase ? blank_cell().pen : pen, 1, 0, 0};
         }
     }
+    // a wide glyph cut by an edge goes whole -- after the fill, so a
+    // protected glyph the fill kept is never half-erased by the cleanup
+    heal_edges(rc.top, rc.bottom, rc.left, rc.right);
     touch();
 }
 
@@ -2652,12 +2702,16 @@ void Screen::copy_rect(const Rect &src, std::span<const int> p) {
         const int r = dst0->top + j;
         if (r > max_row) break;
         stamp(r);
+        int last = dst0->left - 1;
         for (int k = 0; k < w; ++k) {
             const int c = dst0->left + k;
             if (c > max_col) break;
             clean_wide_at(Row{r}, c);
             at(Row{r}, Col{c}) = buf[static_cast<std::size_t>(j * w + k)];
+            last = c;
         }
+        // the copy may carry half a glyph in at either edge
+        if (last >= dst0->left) heal_edges(r, r, dst0->left, last);
     }
     touch();
 }
@@ -2833,6 +2887,10 @@ void Screen::erase_span(std::int32_t r, std::int32_t c0, std::int32_t c1, Attr g
     if (c0 >= c1) return;
     stamp(r);
     if (guard == Attr::None || !any_protected_) {
+        // a wide glyph cut by either edge goes whole (its other half is
+        // outside the span): no half glyph is left on the row
+        clean_wide_at(Row{r}, c0);
+        clean_wide_at(Row{r}, c1 - 1);
         ring_.blank_view_span(r, c0, c1, blank_cell());
         return;
     }

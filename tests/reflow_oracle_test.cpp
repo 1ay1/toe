@@ -38,7 +38,12 @@ namespace {
 // Recorded from the reference grid reflow (toe 4a78ede, before any of the
 // speed work). The logical-line history (LineLog) reproduces it exactly,
 // with history copied and with it taken zero-copy. See the header comment.
-constexpr std::uint64_t kGolden = 0x41014332788a9920ull; // recorded at f76b6da with the portable generator; current toe matches it bit for bit
+//
+// Re-recorded on purpose once: a wide glyph wrapping from the cursor parked
+// on a spacer (where a resize can leave it) blanked the spacer and orphaned
+// its lead -- a half glyph the old digest had folded in. Now the pair goes
+// whole; reverting just that fix reproduces the old digest, 0x41014332788a9920.
+constexpr std::uint64_t kGolden = 0x953d9aaa359e2b9bull;
 
 // std::uniform_int_distribution's output is implementation-defined (libc++
 // and libstdc++ differ), which made the golden digest platform-specific.
@@ -112,7 +117,13 @@ std::string random_history(std::mt19937_64 &rng, int lines, int maxlen) {
         const int k = kind(rng);
         if (k < 6) out += "\x1b[48;5;" + std::to_string(col(rng)) + "m\x1b[K\x1b[0m";   // BCE erase: coloured blanks
         if (k < 20) out += "\x1b[3" + std::to_string(ch(rng) % 8) + "m";
-        if (k >= 90) out += "\x1b[38;2;" + std::to_string(col(rng)) + ";" + std::to_string(col(rng)) + ";9m";
+        if (k >= 90) {
+            // two draws, sequenced: as operands of one `+` chain their order was
+            // unspecified, and gcc and clang drew them opposite ways (the
+            // digest differed by compiler). This is gcc's order, the golden's.
+            const int b = col(rng), g = col(rng);
+            out += "\x1b[38;2;" + std::to_string(g) + ";" + std::to_string(b) + ";9m";
+        }
         const int n = len(rng);
         for (int j = 0; j < n; ++j) {
             const int r = kind(rng);
