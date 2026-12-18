@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Shared by the fuzz targets: a byte reader, the action tracer, the model's
 // invariants, and a hard failure that libFuzzer records as a crash (with the

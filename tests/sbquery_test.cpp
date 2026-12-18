@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Semantic Block Query (DEC 2034) conformance -- the agent read-out.
 //

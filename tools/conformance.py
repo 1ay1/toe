@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LGPL-2.0-or-later
+# SPDX-License-Identifier: MIT
 """Differential conformance test: toe vs an independent reference (pyte).
 
 Feeds the same VT byte stream to toe (via tools/toe_dump) and to pyte, then

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // VT / ANSI escape-sequence parser.
 //

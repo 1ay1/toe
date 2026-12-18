@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // libFuzzer target: the relay framing (toe/vt/sequence.hpp) a multiplexer
 // cuts a child's stream with. A sequence's length never changes as more

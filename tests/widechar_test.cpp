@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 // widechar_test — exhaustive correctness for double-width (CJK/emoji) cells.
 // A wide glyph occupies a LEAD cell (width 2) + a SPACER (width 0). Overwriting
 // either half must dissolve the whole pair, or an orphan lead/spacer lingers and

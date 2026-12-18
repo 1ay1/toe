@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // A main() for the fuzz targets without libFuzzer (any compiler, every ctest
 // run): replays the files and directories named on the command line (a saved

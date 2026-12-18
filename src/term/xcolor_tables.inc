@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT AND LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 // GENERATED from Xlib (src/xcms/LRGB.c Default_RGB_*Tuples) and xorg rgb.txt.
 // Copyright 1990 Tektronix Inc., X Consortium. Do not edit by hand.
 

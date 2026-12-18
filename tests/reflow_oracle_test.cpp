@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // reflow_oracle_test — a resize is a pure function of (state, new size), and
 // this pins that function down bit for bit.

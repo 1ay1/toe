@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LGPL-2.0-or-later
+# SPDX-License-Identifier: MIT
 #
 # toe — the terminal library: VT parse · screen model · scrollback · shell
 # integration · key encoding. It turns bytes into a grid of cells.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Input event value types, shared by the platform layer (which produces them)
 // and the terminal (which consumes them). Kept free of both Wayland/X11 and

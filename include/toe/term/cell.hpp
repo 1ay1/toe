@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // The atoms of the grid: a Cell is a codepoint plus visual attributes. We make
 // every attribute a distinct type — no bare bools threaded positionally, no

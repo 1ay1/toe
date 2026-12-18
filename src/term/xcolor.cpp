@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later AND MIT
+// SPDX-License-Identifier: MIT
 //
 // A port of Xlib's colour-spec parsing (src/ParseCol.c, src/xcms/*.c) for a
 // default TrueColor visual with 8 bits per RGB channel: the configuration

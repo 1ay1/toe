@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Getting the pixels: base64, the transmission media (direct, file, temp
 // file, shared memory), zlib, the formats (palette indexed 8/16, RGB, RGBA,

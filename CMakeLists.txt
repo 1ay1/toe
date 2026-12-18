@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LGPL-2.0-or-later
+# SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.20)
 project(toe VERSION 0.1.0 LANGUAGES CXX)
 

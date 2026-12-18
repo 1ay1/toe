@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // redact.cpp — secret scrubbing for the AI read-out surface. See redact.hpp.
 

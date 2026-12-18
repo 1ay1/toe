@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // toe's side of the differential test (tools/vtdiff): the same records as
 // the vte oracle, cut at the same chunk boundaries, printed in the same token

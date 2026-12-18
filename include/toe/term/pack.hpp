@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // toe::term pack -- a terminal's contents in toe's own terms, for a host to
 // save or hand over and load back WITHOUT parsing a byte of VT.

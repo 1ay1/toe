@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // history_resize_test -- nothing in the scrollback is lost on resize, at
 // hand's sizes: the full Model (10k scrollback, shell-integration prompts),

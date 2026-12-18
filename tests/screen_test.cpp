@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Screen-model assertions. Drives Parser -> Screen with byte strings and
 // checks the resulting grid, cursor and pen. No SDL/GL/PTY. Exit 0 == pass.

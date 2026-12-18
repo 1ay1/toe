@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // toe::target — the compiler and the CPU's vector unit, read ONCE for toe.
 //

@@ -173,4 +173,6 @@ suite; `-DTOE_INSTALL=ON` to emit `find_package` support.
 
 ## License
 
-LGPL-2.0-or-later.
+MIT -- see [LICENSE](LICENSE). `src/term/xcolor.cpp` and
+`src/term/xcolor_tables.inc` are ported from Xlib and keep its X11 notice
+(an MIT-style licence) in their headers.

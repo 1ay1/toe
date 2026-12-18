@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 // grapheme_test -- mode 2027: a cell is a grapheme cluster (UAX #29), as wide
 // as the cluster asks. Flags, ZWJ families, skin tones, VS16/VS15, keycaps,
 // conjuncts and combining marks each take ONE cell (or one wide pair), and

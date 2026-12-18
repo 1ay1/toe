@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // The pure terminal reducer. See update.hpp. This translation unit performs no
 // I/O; it only mutates the Model and returns Cmds.

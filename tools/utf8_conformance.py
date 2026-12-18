@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LGPL-2.0-or-later
+# SPDX-License-Identifier: MIT
 """Exhaustive UTF-8 decoder conformance: toe vs Python's own codec.
 
 Python's UTF-8 decoder with errors="replace" implements the Unicode standard's

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Conformance dump tool. Reads a VT byte stream on stdin (or as a \xNN-escaped
 // argument), feeds it to the model, and prints the resulting grid plus cursor

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Mouse encoding — the bytes a terminal sends a program for a mouse event,
 // in whichever of xterm's reporting modes the program asked for.

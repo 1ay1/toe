@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // libFuzzer target: the VT parser. For any input, the actions are the same
 // fed whole, fed at random cuts, and fed a byte at a time -- every fast path

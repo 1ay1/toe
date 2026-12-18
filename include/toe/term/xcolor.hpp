@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // X11 colour specifications (XParseColor), for OSC 4/5/10-19 colour control.
 //

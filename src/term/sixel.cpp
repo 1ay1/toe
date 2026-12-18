@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Sixel (DEC VT3xx graphics, DCS P1;P2;P3 q ... ST): colour registers in RGB
 // and DEC's HLS, private or shared between images (mode 1070), raster

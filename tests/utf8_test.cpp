@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // UTF-8 decoder conformance. The Unicode standard (Table 3-7) defines which
 // byte sequences are well-formed; a decoder MUST reject overlong encodings,

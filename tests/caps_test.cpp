@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Capability-reporting conformance: what toe TELLS applications must match
 // what it actually does.

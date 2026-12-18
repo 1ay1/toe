@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // xcolor_test — X11 colour specs parse exactly as Xlib's XParseColor does.
 //

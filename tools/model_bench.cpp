@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // model_bench — measures the MODEL pipeline (parser + Screen apply) in
 // isolation, no GL, no PTY. This is where scroll/alt-screen/wide-char costs

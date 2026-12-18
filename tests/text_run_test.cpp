@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // The parser's UTF-8 run path (Parser::utf8_fast -> Screen::put_text) is an
 // optimisation, never a behaviour: whatever the bytes, a screen fed them in

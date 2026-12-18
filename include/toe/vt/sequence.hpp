@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Escape sequences as units: where one ends, how a CSI splits into its
 // parts, and which ones are questions -- without interpreting them.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // The kitty graphics protocol: parsing a command, chunked transmission,
 // storing images (ids, numbers, quota), putting placements, replies and

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // The 256-colour palette and Color -> Rgb resolution. SGR handling stays pure
 // (the screen only records *which* colour, as a sum type); this is what turns

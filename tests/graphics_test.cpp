@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Inline pictures, protocol conformance: kitty graphics (APC _G) in full,
 // sixel, and iTerm2's OSC 1337 File=.

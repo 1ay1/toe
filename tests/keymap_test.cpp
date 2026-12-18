@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Exhaustive keyboard-encoding tests. Every assertion is checked against the
 // xterm convention (verified with `showkey -a` / infocmp on a real xterm):

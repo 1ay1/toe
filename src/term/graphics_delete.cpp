@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Placements going away: kitty's a=d in all its forms, the screen clearing,
 // text scrolling (with margins: pictures inside them move and are clipped

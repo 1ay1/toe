@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LGPL-2.0-or-later
+# SPDX-License-Identifier: MIT
 #
 # Install + export rules: make toe consumable via find_package(toe).
 #
@@ -55,3 +55,7 @@ configure_file(
   "${CMAKE_CURRENT_BINARY_DIR}/toe.pc" @ONLY)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/toe.pc"
         DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
+
+# --- the licence (MIT: its notice goes with every copy) ----------------------
+install(FILES "${PROJECT_SOURCE_DIR}/LICENSE"
+        DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/licenses/toe")

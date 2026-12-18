@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Command-log test: drive OSC 133 shell-integration marks (+ OSC 7) through the
 // pure reducer and assert the resulting CommandBlock ring — command text, output

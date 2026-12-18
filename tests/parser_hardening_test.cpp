@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // The parser against hostile and broken input: everything a child can send
 // that isn't a well-formed sequence. One block per rule, each with the case

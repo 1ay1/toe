@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // linelog_test -- LineLog's row view against a naive re-wrap, exhaustively:
 // random logical lines (wide glyphs, blanks, colours), stored both as owned

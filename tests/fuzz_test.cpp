@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Robustness fuzz: a terminal is fed bytes by an untrusted child, so NO input
 // may crash it, hang it, or corrupt memory. This drives the model with random

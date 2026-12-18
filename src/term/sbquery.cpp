@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // sbquery.cpp — DEC 2034 Semantic Block Query implementation. See sbquery.hpp.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Fast, correct codepoint display width — a GENERATED two-stage table (NOT libc
 // wcwidth, which is locale-dependent, slow, and often out of date).

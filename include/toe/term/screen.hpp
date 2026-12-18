@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // The screen: a fixed grid of cells plus a cursor and the active pen. It is
 // the reduction target for the parser's Action stream — `apply(Action)` is the

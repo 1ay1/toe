@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // A unified, zero-copy row ring for the terminal grid + scrollback.
 //

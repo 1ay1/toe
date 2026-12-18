@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Where a placement's pixels land: the source rect, the cells it spans
 // (c= and r=, one of them derived from the aspect, or both with the

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Resize robustness: content integrity across reflow, and scroll-position
 // STABILITY — a resize / font change must not lose data, corrupt scrollback, or

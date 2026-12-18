@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // The Screen's side of inline pictures: where each one is drawn this frame
 // (placements, and kitty's Unicode placeholders -- U+10EEEE cells whose

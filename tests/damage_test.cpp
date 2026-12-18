@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // The damage keys are a promise to every cache built on them: a renderer that
 // reuses a row because row_version() held still, or a minimap that keeps its

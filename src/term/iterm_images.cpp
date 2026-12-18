@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // iTerm2's inline images (OSC 1337 ; File=<args>:<base64 file>), as iTerm2,
 // WezTerm, mintty and Konsole take them: width / height in cells, px, % of

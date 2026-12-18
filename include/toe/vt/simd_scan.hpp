@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // simd_scan — find the first NON-printable-ASCII byte in a buffer, fast.
 //

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Grapheme clusters (UAX #29, extended) and the cells one takes -- what makes
 // "e" + U+0301, a flag, a family emoji, a skin-toned thumb or a Devanagari

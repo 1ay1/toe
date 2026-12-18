@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // libFuzzer target: the whole terminal model (parser -> Screen::apply, every
 // CSI/OSC/DCS/APC handler, scroll regions, alternate screen, wide glyphs,

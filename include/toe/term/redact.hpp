@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // redact.hpp — scrub secrets from terminal text before it leaves for an agent.
 //

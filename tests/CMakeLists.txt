@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LGPL-2.0-or-later
+# SPDX-License-Identifier: MIT
 #
 # Every test links only toe::toe and runs headless: no window, no GL context,
 # no PTY, no fonts. That is a property of the library, not of the tests — the

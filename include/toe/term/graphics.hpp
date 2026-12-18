@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Inline pictures: the kitty graphics protocol (APC _G), sixel (DCS q) and
 // iTerm2's inline images (OSC 1337 File=). This owns the decoded pixels and

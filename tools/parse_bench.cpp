@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Microbenchmark for the VT parser's ground-state scan (SIMD vs the workload).
 // Feeds a large realistic buffer through Parser::feed and reports GB/s. Build:

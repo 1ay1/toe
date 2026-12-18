@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // toe_term — a headless terminal: run a program on a pty with toe as its
 // terminal. Everything the program writes is folded into a toe Model, and

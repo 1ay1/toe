@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Spilling history from the row ring into the line log (Screen::
 // spill_history) is a storage decision, never a behaviour: a screen that

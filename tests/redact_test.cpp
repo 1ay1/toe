@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Redactor test: secret patterns + high-entropy heuristic scrub, and ordinary
 // text is left intact.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // kitty animation: loading frames (a=f), controlling the animation (a=a),
 // composing frames (a=c), and the terminal-driven clock.

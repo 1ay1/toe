@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: LGPL-2.0-or-later
+# SPDX-License-Identifier: MIT
 # Run esctest2 (the xterm maintainer's conformance suite) against toe.
 #
 #   tools/esctest.sh [include-regex] [extra esctest args...]

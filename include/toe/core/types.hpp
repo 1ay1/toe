@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Foundational value types. The terminal is a 2-D grid, and the single most
 // common bug class in emulators is silently swapping a row for a column or a

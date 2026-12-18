@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // sbquery.hpp — DEC Private Mode 2034: the Semantic Block Query.
 //

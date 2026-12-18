@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // pack / unpack (toe/term/pack.hpp): a screen's cells, compactly, and back
 // into the history log and the grid without the parser.

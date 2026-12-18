@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 //
 // Standalone assertions for the VT parser. Runs without SDL/GL/PTY — the
 // parser is a pure (state, byte) -> action function, so we can drive it with
