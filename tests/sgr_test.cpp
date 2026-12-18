@@ -117,7 +117,50 @@ int main() {
     expect_fg("\033[38;2;1m", kDefaultFg, "38;2;1 (truncated) leaves fg alone");
     expect_fg("\033[38;2;1;2m", kDefaultFg, "38;2;1;2 (truncated) leaves fg alone");
     expect_fg("\033[38:2::1m", kDefaultFg, "38:2::1 (truncated colon) leaves fg alone");
-    expect_fg("\033[38;5m", kDefaultFg, "38;5 with no index leaves fg alone");
+    expect_fg("\033[38:5m", kDefaultFg, "38:5 with no index leaves fg alone");
+    expect_fg("\033[38:2:1:2m", kDefaultFg, "38:2:1:2 (truncated colon, no CS) leaves fg alone");
+
+    // --- colon form: the subparameter count decides the colour-space slot ---
+    // 38:2:R:G:B followed by another parameter was read as 2:CS:R:G with B
+    // taken from the next parameter.
+    {
+        const term::Pen p = pen_after("\033[38:2:10:20:30;1m");
+        const term::Palette pal;
+        expect(pal.resolve(p.fg, true) == rgb(10, 20, 30), "38:2:R:G:B;1 reads R:G:B (no colour-space slot)");
+        expect(has(p.attr, term::Attr::Bold), "38:2:R:G:B;1 still applies the 1");
+    }
+    {
+        const term::Pen p = pen_after("\033[38:2:7:10:20:30;1m");
+        const term::Palette pal;
+        expect(pal.resolve(p.fg, true) == rgb(10, 20, 30), "38:2:CS:R:G:B;1 skips the colour space");
+        expect(has(p.attr, term::Attr::Bold), "38:2:CS:R:G:B;1 still applies the 1");
+    }
+    {
+        const term::Pen p = pen_after("\033[48:2:1:2:3;38:2:4:5:6m");
+        const term::Palette pal;
+        expect(pal.resolve(p.bg, false) == rgb(1, 2, 3) && pal.resolve(p.fg, true) == rgb(4, 5, 6),
+               "two no-CS colon colours in one SGR");
+    }
+    expect_fg("\033[38:2:1:2:3:4:5m", rgb(2, 3, 4), "38:2:CS:R:G:B:extra ignores trailing subparams");
+
+    // --- out-of-range colour values: the colour is ignored, the rest isn't ---
+    // They used to wrap: 38;5;300 came out as index 44.
+    expect_fg("\033[38;5;300m", kDefaultFg, "38;5;300 is ignored");
+    expect_fg("\033[38:5:256m", kDefaultFg, "38:5:256 is ignored");
+    expect_fg("\033[38;2;300;0;0m", kDefaultFg, "38;2;300;0;0 is ignored");
+    expect_fg("\033[38:2::1:2:256m", kDefaultFg, "38:2::1:2:256 is ignored");
+    expect_fg("\033[31;38;5;300m", rgb(0xcc, 0, 0), "an ignored 38;5;300 keeps the earlier fg");
+    {
+        const term::Pen p = pen_after("\033[38;5;300;1;48;2;1;2;3m");
+        const term::Palette pal;
+        expect(has(p.attr, term::Attr::Bold), "the SGR continues after 38;5;300 (bold)");
+        expect(pal.resolve(p.bg, false) == rgb(1, 2, 3), "the SGR continues after 38;5;300 (bg)");
+    }
+    {
+        const term::Pen p = pen_after("\033[38;2;1;999;3;1m");
+        expect(has(p.attr, term::Attr::Bold), "the SGR continues after 38;2;1;999;3");
+    }
+    expect_ulcol("\033[58;5;256m", kDefaultFg, "58;5;256 is ignored");
 
     // --- basic and bright colours -----------------------------------------
     expect_fg("\033[31m", rgb(0xcc, 0, 0), "SGR 31 = red");

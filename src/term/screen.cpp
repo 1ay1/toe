@@ -3976,24 +3976,38 @@ void Screen::apply_sgr(std::span<const int> params, std::span<const std::uint8_t
                 };
                 // A colon-form sequence has its selector as a subparameter.
                 const bool colon = is_sub(i + 1);
+                // Colon form: the whole group is the run of subparameters
+                // after the 38, so it is consumed even when it's malformed.
+                std::size_t group_end = i + 1;
+                if (colon)
+                    while (group_end < params.size() && is_sub(group_end)) ++group_end;
+                // The values must lie inside the group (colon) or the list.
+                const std::size_t lim = colon ? group_end : params.size();
+                // xterm ignores a colour with an out-of-range value (the
+                // sub-sequence is consumed, the rest of the SGR still applies).
+                const auto in_range = [](int v, int max) { return v >= 0 && v <= max; };
                 if (i + 1 < params.size() && params[i + 1] == 5) {
                     // Indexed: 38;5;n or 38:5:n -- same shape either way.
-                    if (i + 2 < params.size()) {
-                        *target = IndexedColor{static_cast<std::uint8_t>(params[i + 2])};
+                    if (i + 2 < lim) {
+                        if (in_range(params[i + 2], 255))
+                            *target = IndexedColor{static_cast<std::uint8_t>(params[i + 2])};
                         i += 2;
                     }
                 } else if (i + 1 < params.size() && params[i + 1] == 2) {
-                    // Direct colour. The colon form inserts a colour-space id;
-                    // skip it when the parameter count shows it's there.
+                    // Direct colour. The colon form may carry a colour-space
+                    // id: 2:R:G:B (3 values after the 2) or 2:CS:R:G:B (4),
+                    // told apart by counting the group's subparameters.
                     std::size_t r = i + 2;
-                    if (colon && i + 5 < params.size()) r = i + 3; // skip colour-space
-                    if (r + 2 < params.size()) {
-                        *target = TrueColor{Rgb{static_cast<std::uint8_t>(params[r]),
-                                                static_cast<std::uint8_t>(params[r + 1]),
-                                                static_cast<std::uint8_t>(params[r + 2])}};
+                    if (colon && group_end - (i + 2) >= 4) r = i + 3; // skip colour-space
+                    if (r + 2 < lim) {
+                        if (in_range(params[r], 255) && in_range(params[r + 1], 255) && in_range(params[r + 2], 255))
+                            *target = TrueColor{Rgb{static_cast<std::uint8_t>(params[r]),
+                                                    static_cast<std::uint8_t>(params[r + 1]),
+                                                    static_cast<std::uint8_t>(params[r + 2])}};
                         i = r + 2;
                     }
                 }
+                if (colon && group_end > i + 1) i = group_end - 1; // skip the rest of the group
             } else if (c == 59) {
                 pen_.underline_color = DefaultColor{}; // reset underline colour to fg
             }

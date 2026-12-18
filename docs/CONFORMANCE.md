@@ -279,7 +279,10 @@ with OSC 4/104 and OSC 10/11/12 dynamic colours · DEC line attributes (double
 width/height) · the DEC line-drawing charset with G0/G1 designation and SO/SI.
 
 A truncated extended colour (`38;2;1`, `38:2::1`, bare `38`) leaves the pen
-alone rather than reading past the parameter list.
+alone rather than reading past the parameter list. The colon form's
+colour-space slot is decided by counting the subparameters (`2:R:G:B` or
+`2:CS:R:G:B`); a value out of range (`38;5;300`, `38;2;300;0;0`) makes xterm
+ignore that colour, and toe too, while the rest of the SGR still applies.
 
 ### Modes
 ANSI: KAM IRM SRM LNM. DEC: DECCKM DECCOLM (with ?40 and DECNCSM) DECSCLM
@@ -316,6 +319,10 @@ the default for a slot the app had just set, were both exactly this bug.
 Colour control is xterm's whole set: OSC 4 (palette, 256+n for specials),
 OSC 5 (special colours), OSC 10–19 (all ten dynamic colours, with xterm's
 chaining of extra specs to the next number), OSC 104/105/110–119 resets.
+Resets and RIS restore the embedder's configured scheme
+(`Screen::set_base_palette`: 16 ANSI colours, fg/bg, optional cursor and
+selection colours), not toe's built-ins; slots 16–255 restore to xterm's
+cube and grey ramp.
 Replies use the terminator the query used (BEL or ST). Specs parse exactly
 as XParseColor (see above). A malformed spec ends the list, as in xterm.
 
@@ -418,6 +425,10 @@ the code and declaring it correct:
 | Reflow could put a wide lead in the last column with its spacer on the next row | fuzz invariant |
 | Trimming a trailing blank could orphan a wide lead | fuzz invariant |
 | OSC 4/10/11/12 queries answered from the built-in defaults, so an app that set a colour and read it back saw its own write vanish | round-trip invariant |
+| OSC 104 and RIS reset slots 0–15 to toe's built-in colours instead of the embedder's scheme; an unset OSC 12/17/19 query ignored a configured cursor/selection colour | hand probe (light theme) |
+| SGR `38:2:R:G:B;1` (colon, no colour-space slot, more parameters after) read G:B:1 as the colour | code audit |
+| SGR `38;5;300` and `38;2;300;0;0` wrapped to another colour (xterm ignores the colour) | code audit |
+| The colour edit log grew by one entry per OSC colour sequence, without bound | code audit |
 | DA3 silently dropped (an app can block on it) | capability audit |
 | RIS never cleared the hyperlink table | code audit during the above |
 | HPA, HPR, VPR, DECCRA, DECIC, DECDC, DECSED, DECSEL, DECSERA, DECSCA, SPA/EPA, DECSACE, XTREPORTSGR, XTSAVE/XTRESTORE, DECSCL levels, title stack, IRM, LNM, reverse wrap, SOS/PM: not implemented at all | esctest2 |

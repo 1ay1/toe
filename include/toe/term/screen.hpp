@@ -260,21 +260,44 @@ public:
     // app has made. Colour QUERIES must be answered from this, not from the
     // built-in defaults.
     [[nodiscard]] const Palette &palette() const noexcept { return palette_; }
-    // Seed the live palette's default fg/bg from config, WITHOUT recording a
-    // ColorEdit: this is the starting state, not an app-driven change, so the
-    // host's renderer has no edit to replay.
-    void set_default_palette_colors(Rgb fg, Rgb bg) noexcept {
-        (void)palette_.set_default_fg(fg);
-        (void)palette_.set_default_bg(bg);
-        configured_fg_ = fg;
-        configured_bg_ = bg;
+    // The embedder's colour scheme: the 16 ANSI colours, text fg/bg, and
+    // optionally a cursor colour and selection bg/fg (xterm's highlight
+    // colours, OSC 17/19). These become both the current colours and what
+    // OSC 104, OSC 110-119 and RIS restore (slots 16-255 restore to the
+    // xterm cube and grey ramp). Unset cursor/selection queries report the
+    // configured colour when there is one. App overrides are dropped.
+    // To draw, read palette(): see "what an embedder reads" in palette.hpp.
+    void set_base_palette(const std::array<Rgb, 16> &ansi, Rgb fg, Rgb bg,
+                          std::optional<Rgb> cursor = std::nullopt,
+                          std::optional<Rgb> selection_bg = std::nullopt,
+                          std::optional<Rgb> selection_fg = std::nullopt) {
+        palette_.set_base(ansi, fg, bg, cursor, selection_bg, selection_fg);
+        color_edits_.clear(); // the app's edits no longer apply
+        ++palette_epoch_;
+        touch();
     }
+    // Older form: configured fg/bg, and the CURRENT slots 0-15 become the
+    // configured ANSI colours (so 16 index edit_color() calls followed by
+    // this one configure a whole scheme). Cursor/selection base is kept.
+    // Records no ColorEdit: this is the starting state, not an app change.
+    void set_default_palette_colors(Rgb fg, Rgb bg) {
+        palette_.set_base_fg_bg(fg, bg);
+        // Those slots and fg/bg are now the base, not app edits.
+        using T = ColorEdit::Target;
+        std::erase_if(color_edits_, [](const ColorEdit &o) {
+            return (o.target == T::index && o.index < 16) || o.target == T::fg || o.target == T::bg;
+        });
+        ++palette_epoch_;
+    }
+    // The app's colour edits since the last set_base_palette(), at most one
+    // per target (the latest), in order: replaying them over the configured
+    // base gives palette(). Bounded by the number of targets (~280).
     [[nodiscard]] const std::vector<ColorEdit> &color_edits() const noexcept {
         return color_edits_;
     }
     // Record a dynamic-colour change (called from OSC handling).
     void edit_color(const ColorEdit &e) {
-        color_edits_.push_back(e);
+        log_color_edit(e);
         // Keep a live palette alongside the edit log so a colour QUERY can
         // report what is actually in effect. Answering OSC 4/10/11/12 queries
         // from the built-in defaults made the terminal lie about any colour the
@@ -286,39 +309,34 @@ public:
             else (void)palette_.set_index(e.index, e.rgb);
             break;
         case ColorEdit::Target::fg:
-            if (e.reset) (void)palette_.set_default_fg(configured_fg_);
+            if (e.reset) (void)palette_.reset_dynamic(10);
             else (void)palette_.set_default_fg(e.rgb);
             break;
         case ColorEdit::Target::bg:
-            if (e.reset) (void)palette_.set_default_bg(configured_bg_);
+            if (e.reset) (void)palette_.reset_dynamic(11);
             else (void)palette_.set_default_bg(e.rgb);
             break;
         case ColorEdit::Target::cursor:
-            if (e.reset) (void)palette_.set_cursor_color(std::nullopt);
+            if (e.reset) (void)palette_.reset_dynamic(12);
             else (void)palette_.set_cursor_color(e.rgb);
             break;
         case ColorEdit::Target::dynamic: // OSC 13..19 (index = the OSC number)
-            (void)palette_.set_dynamic(e.index, e.reset ? std::nullopt : std::optional<Rgb>{e.rgb});
+            if (e.reset) (void)palette_.reset_dynamic(e.index);
+            else (void)palette_.set_dynamic(e.index, e.rgb);
             break;
         case ColorEdit::Target::special: // OSC 5 slot (index 0..4)
             (void)palette_.set_special(e.index, e.reset ? std::nullopt : std::optional<Rgb>{e.rgb});
             break;
-        case ColorEdit::Target::all: {
+        case ColorEdit::Target::all:
             // OSC 104 with no index: the 256 palette slots only (xterm
-            // ResetAnsiColorRequest). fg/bg/cursor/specials are untouched.
-            const Palette fresh{};
-            for (int i = 0; i < 256; ++i)
-                (void)palette_.set_index(static_cast<std::uint8_t>(i), fresh.by_index(static_cast<std::uint8_t>(i)));
+            // ResetAnsiColorRequest), back to the configured base.
+            palette_.reset_indices();
             break;
-        }
-        case ColorEdit::Target::everything: {
-            // RIS: back to the starting palette, fg/bg the host's CONFIGURED
-            // colours (not the built-ins, not whatever the program set).
+        case ColorEdit::Target::everything:
+            // RIS: everything back to the CONFIGURED base (not the
+            // built-ins, not whatever the program set).
             palette_.reset();
-            (void)palette_.set_default_fg(configured_fg_);
-            (void)palette_.set_default_bg(configured_bg_);
             break;
-        }
         }
         ++palette_epoch_;
         touch();
@@ -946,6 +964,8 @@ public:
     [[nodiscard]] const std::string &icon_title() const noexcept { return icon_title_; }
     [[nodiscard]] bool insert_mode() const noexcept { return insert_mode_; }
     [[nodiscard]] bool newline_mode() const noexcept { return newline_mode_; }
+    // DECSCNM (CSI ? 5 h/l): the app asked for the whole screen in reverse
+    // video. toe only tracks it; the host swaps default fg/bg when drawing.
     [[nodiscard]] bool reverse_video() const noexcept { return decscnm_; }
     [[nodiscard]] int mouse_encoding() const noexcept { return mouse_encoding_; }
     [[nodiscard]] bool alternate_scroll() const noexcept { return alt_scroll_; }
@@ -975,10 +995,23 @@ private:
     std::vector<std::uint8_t> kitty_stack_[2]{{0}, {0}};
     int modify_other_keys_ = 0;
     // Dynamic-colour edits (OSC 4/104/10/11/12/112), applied by the renderer.
+    // Bounded: an edit replaces the previous one to the same target, a full
+    // index reset drops the index edits it covers, RIS drops everything.
     std::vector<ColorEdit> color_edits_{};
+    void log_color_edit(const ColorEdit &e) {
+        using T = ColorEdit::Target;
+        if (e.target == T::everything) {
+            color_edits_.clear();
+        } else {
+            std::erase_if(color_edits_, [&](const ColorEdit &o) {
+                if (e.target == T::all) return o.target == T::all || o.target == T::index;
+                return o.target == e.target && o.index == e.index;
+            });
+        }
+        color_edits_.push_back(e);
+    }
     std::uint64_t palette_epoch_{0};
-    Palette palette_{}; // the live palette, mirroring color_edits_
-    Rgb configured_fg_{Palette{}.default_fg()}, configured_bg_{Palette{}.default_bg()}; // OSC 110/111 targets
+    Palette palette_{}; // the live palette: the configured base with color_edits_ applied
     bool on_alt_{false};
     bool bracketed_paste_{false};
     bool app_cursor_keys_{false};

@@ -4,7 +4,9 @@
 
 namespace toe::term {
 
-Palette::Palette() {
+namespace {
+std::array<Rgb, 256> make_table() {
+    std::array<Rgb, 256> table_{};
     // 0-15: standard + bright ANSI colours (a common Tango-ish set).
     static constexpr std::array<Rgb, 16> base = {{
         {0x00, 0x00, 0x00}, {0xcc, 0x00, 0x00}, {0x4e, 0x9a, 0x06}, {0xc4, 0xa0, 0x00},
@@ -30,6 +32,20 @@ Palette::Palette() {
         const auto v = static_cast<std::uint8_t>(8 + i * 10);
         table_[static_cast<std::size_t>(232 + i)] = Rgb{v, v, v};
     }
+    return table_;
+}
+// A function-local static: a Palette built during another TU's static init
+// still sees the table filled.
+const std::array<Rgb, 256> &builtin_table() {
+    static const std::array<Rgb, 256> t = make_table();
+    return t;
+}
+} // namespace
+
+Rgb Palette::builtin(std::uint8_t i) noexcept { return builtin_table()[i]; }
+
+Palette::Palette() : table_{builtin_table()} {
+    for (std::size_t i = 0; i < 16; ++i) base_ansi_[i] = table_[i];
 }
 
 } // namespace toe::term

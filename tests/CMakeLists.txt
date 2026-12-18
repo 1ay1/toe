@@ -52,6 +52,10 @@ add_executable(sgr_test sgr_test.cpp)
 target_link_libraries(sgr_test PRIVATE toe::toe)
 add_test(NAME sgr COMMAND sgr_test)
 
+add_executable(color_test color_test.cpp)
+target_link_libraries(color_test PRIVATE toe::toe)
+add_test(NAME color COMMAND color_test)
+
 add_executable(paint_test paint_test.cpp)
 target_link_libraries(paint_test PRIVATE toe::toe)
 add_test(NAME paint COMMAND paint_test)
