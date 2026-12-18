@@ -165,6 +165,7 @@ public:
     // are first exposed (fill_to). `blank` is the fill cell.
     void reset(std::int32_t rows, std::int32_t cols, std::size_t scroll, const Cell &blank) {
         ++history_seq_;
+        perm_on_ = false;
         rows_ = rows < 0 ? 0 : rows;
         cols_ = cols < 0 ? 0 : cols;
         cap_slots_ = static_cast<std::size_t>(rows_) + scroll;
@@ -197,6 +198,7 @@ public:
         // [0, history + rows) is written by the caller. (It filled 10k-line
         // reflows' worth of rows_ x cols_ cells only to overwrite them.)
         ++history_seq_;
+        perm_on_ = false;
         rows_ = rows < 0 ? 0 : rows;
         cols_ = cols < 0 ? 0 : cols;
         cap_slots_ = static_cast<std::size_t>(rows_) + scroll;
@@ -247,6 +249,7 @@ public:
     /// Hand the arena over (frozen, to a LineLog); the ring must be reset
     /// before it is used again.
     [[nodiscard]] CellArena take_storage() noexcept {
+        normalize();
         CellArena a;
         a.swap(arena_);
         filled_slots_ = 0;
@@ -260,7 +263,22 @@ public:
     // (This is the trick alacritty's Storage::compute_index uses.)
     [[nodiscard]] std::size_t slot_of(std::size_t abs) const noexcept {
         std::size_t s = head_ + abs;
+        // A region scroll rotated the visible rows (rotate_region): visible
+        // row r lives at ring offset perm_[r] past the view's base.
+        if (perm_on_) [[unlikely]] {
+            const std::size_t vb = count_ - static_cast<std::size_t>(rows_);
+            if (abs >= vb) s = head_ + vb + perm_[abs - vb];
+        }
         return s >= cap_slots_ ? s - cap_slots_ : s;
+    }
+
+    /// Put the visible rows back in ring order, if a region scroll rotated
+    /// them (see rotate_region). Anything that moves rows between the view
+    /// and the scrollback, reshapes the ring or reads its arena as physical
+    /// rows calls this first; the cost (a row copy per displaced row) is paid
+    /// once per switch from region scrolling to that, never per line.
+    void normalize() noexcept {
+        if (perm_on_) [[unlikely]] apply_perm();
     }
     // Pointer to the `cols` cells of absolute row `abs`.
     [[nodiscard]] Cell *abs_row(std::size_t abs) noexcept {
@@ -349,6 +367,7 @@ public:
     // evicted top row is kept (primary buffer) or discarded (alt screen).
     // Returns the absolute index of the newly blanked bottom row.
     std::size_t scroll_up_one(bool push_scrollback, const Cell &blank) noexcept {
+        normalize();
         set_blank(blank);
         if (push_scrollback) ++history_seq_;
         if (push_scrollback && count_ < cap_slots_) {
@@ -469,6 +488,7 @@ public:
     // Drop all scrollback (used on RIS / alt-screen enter): keep only the
     // visible grid as the live rows.
     void clear_scrollback() noexcept {
+        normalize();
         ++history_seq_;
         // Move the visible rows to the front conceptually by making them the
         // only live rows. Their slots stay put; we just forget the scrollback.
@@ -482,6 +502,7 @@ public:
     // ring fills from slot 0 in order) can no longer vouch for any slot, so
     // each is blanked as scroll_up_one claims it -- its used_ prefix only.
     void drop_oldest(std::size_t k) noexcept {
+        normalize();
         k = std::min(k, scrollback());
         if (k == 0) return;
         ++history_seq_;
@@ -517,6 +538,7 @@ public:
     // Used for non-reflow resizes (alt screen, or height-only changes).
     void resize_keep(std::int32_t new_rows, std::int32_t new_cols, std::size_t scroll,
                      const Cell &blank) {
+        normalize();
         ++history_seq_;
         new_rows = new_rows < 0 ? 0 : new_rows;
         new_cols = new_cols < 0 ? 0 : new_cols;
@@ -598,12 +620,12 @@ private:
         filled_slots_ = to;
     }
 
-    // Left-rotate visible rows [top,bottom] (inclusive) by k, moving both cell
-    // contents and wrapped flags. std::rotate semantics: the row originally at
-    // top+k ends up at top. Rows are non-contiguous in the ring (modular), so
-    // we rotate via the cycle-leader (juggling) algorithm using a single
-    // reusable scratch row — O(span*cols) copies, ZERO heap allocation per call
-    // (the scroll-region hot path fires this hundreds of thousands of times).
+    // Left-rotate visible rows [top,bottom] (inclusive) by k. std::rotate
+    // semantics: the row originally at top+k ends up at top. No cell moves:
+    // the rows' ring offsets rotate in perm_ (slot_of reads it), so a region
+    // scroll is O(span) integers, as foot's row-pointer array makes it --
+    // the copy it replaced (O(span x used)) was ~270 ns a line in a 50-row
+    // region, most of a `yes` flood under a status bar or in a tmux pane.
     void rotate_region(std::int32_t top, std::int32_t bottom, std::int32_t k) noexcept {
         if (top < 0) top = 0;
         if (bottom > rows_ - 1) bottom = rows_ - 1;
@@ -612,58 +634,47 @@ private:
         k %= span;
         if (k < 0) k += span;
         if (k == 0) return;
-        const std::size_t rowbytes = static_cast<std::size_t>(cols_) * sizeof(Cell);
-        const std::size_t vbase = view_base();
-        // Reusable scratch row (grows once, then persists across calls).
-        if (scratch_.size() < static_cast<std::size_t>(cols_))
-            scratch_.resize(static_cast<std::size_t>(cols_));
-        Cell *tmp = scratch_.data();
-
-        // Left-rotate by k using cycle leaders: element i receives element
-        // (i+k) mod span. gcd(span,k) cycles cover all positions; each element
-        // is moved exactly once. Track wrapped/used alongside the cell bytes.
-        // Only the prefix that can differ moves: past its used_ every row is
-        // the fill, so row i receiving row j copies max(used i, used j)
-        // cells -- a pane of short lines rotates a few cells per row, not
-        // the full width (`yes` in a tmux pane was 0.5 MB/s).
-        const std::int32_t g = gcd_i32(span, k);
-        for (std::int32_t start = 0; start < g; ++start) {
-            const std::int32_t s0 = top + start;
-            const std::size_t slot0 = slot_of(vbase + static_cast<std::size_t>(s0));
-            const bool w0 = wrapped_[slot0];
-            const std::uint8_t wd0 = wide_[slot0];
-            const std::size_t u0 = used_[slot0];
-            std::memcpy(tmp, view_row(s0), std::min(u0, static_cast<std::size_t>(cols_)) * sizeof(Cell));
-            std::int32_t i = start;
-            for (;;) {
-                const std::int32_t j = (i + k) % span;
-                if (j == start) break;
-                Cell *di = view_row(top + i);
-                const Cell *sj = view_row(top + j);
-                const std::size_t sloti = slot_of(vbase + static_cast<std::size_t>(top + i));
-                const std::size_t slotj = slot_of(vbase + static_cast<std::size_t>(top + j));
-                std::memcpy(di, sj, std::min(std::max(used_[sloti], used_[slotj]), static_cast<std::size_t>(cols_)) * sizeof(Cell));
-                wrapped_[sloti] = wrapped_[slotj];
-                wide_[sloti] = wide_[slotj];
-                used_[sloti] = used_[slotj];
-                i = j;
-            }
-            Cell *dlast = view_row(top + i);
-            const std::size_t slotlast = slot_of(vbase + static_cast<std::size_t>(top + i));
-            const std::size_t ul = std::min(u0, static_cast<std::size_t>(cols_));
-            const std::size_t old = std::min(used_[slotlast], static_cast<std::size_t>(cols_));
-            std::memcpy(dlast, tmp, ul * sizeof(Cell));
-            if (old > ul) std::fill(dlast + ul, dlast + old, fill_);   // what was past u0 in row 0: the fill
-            wrapped_[slotlast] = w0;
-            wide_[slotlast] = wd0;
-            used_[slotlast] = u0;
+        if (!perm_on_) {
+            perm_.resize(static_cast<std::size_t>(rows_));
+            for (std::size_t r = 0; r < perm_.size(); ++r) perm_[r] = static_cast<std::uint32_t>(r);
+            perm_on_ = true;
         }
-        (void)rowbytes;
+        std::rotate(perm_.begin() + top, perm_.begin() + top + k, perm_.begin() + bottom + 1);
     }
 
-    static std::int32_t gcd_i32(std::int32_t a, std::int32_t b) noexcept {
-        while (b) { std::int32_t t = a % b; a = b; b = t; }
-        return a;
+    // The rows rotate_region moved go back to their ring positions: offset
+    // r receives the row perm_[r] points at, cycle by cycle through one
+    // scratch row. Cells, used_, wrapped_ and wide_ travel together.
+    [[gnu::noinline, gnu::cold]] void apply_perm() noexcept {
+        perm_on_ = false;   // from here slot_of is plain ring order
+        const std::size_t vb = view_base();
+        const std::size_t R = perm_.size();
+        const std::size_t width = static_cast<std::size_t>(cols_);
+        if (scratch_.size() < width) scratch_.resize(width);
+        perm_done_.assign(R, false);
+        for (std::size_t r = 0; r < R; ++r) {
+            if (perm_done_[r] || perm_[r] == r) { perm_done_[r] = true; continue; }
+            const std::size_t s0 = slot_of(vb + r);
+            std::memcpy(scratch_.data(), abs_row(vb + r), width * sizeof(Cell));
+            const bool w0 = wrapped_[s0];
+            const std::uint8_t wd0 = wide_[s0];
+            const std::size_t u0 = used_[s0];
+            std::size_t i = r;
+            for (;;) {
+                perm_done_[i] = true;
+                const std::size_t j = perm_[i];
+                const std::size_t si = slot_of(vb + i);
+                if (j == r) {
+                    std::memcpy(abs_row(vb + i), scratch_.data(), width * sizeof(Cell));
+                    wrapped_[si] = w0; wide_[si] = wd0; used_[si] = u0;
+                    break;
+                }
+                const std::size_t sj = slot_of(vb + j);
+                std::memcpy(abs_row(vb + i), abs_row(vb + j), width * sizeof(Cell));
+                wrapped_[si] = wrapped_[sj]; wide_[si] = wide_[sj]; used_[si] = used_[sj];
+                i = j;
+            }
+        }
     }
 
     void ensure_blank_line() {
@@ -698,7 +709,12 @@ private:
     std::vector<std::uint8_t> wide_{};         // per-slot: may hold a width-2 glyph (set by the only writer of one)
     std::vector<std::size_t> used_{};  // per-slot high-water column (dirty prefix)
     std::vector<Cell> blank_line_{};   // cached blank row for fast blanking
-    std::vector<Cell> scratch_{};      // reusable scratch row for rotate_region
+    std::vector<Cell> scratch_{};      // reusable scratch row for apply_perm
+    // Visible row r lives at ring offset perm_[r] past the view's base while
+    // perm_on_ (a region scroll rotated it; see rotate_region / slot_of).
+    std::vector<std::uint32_t> perm_{};
+    std::vector<bool> perm_done_{};
+    bool perm_on_ = false;
     bool blank_line_valid_ = false;    // is blank_line_ current for blank_?
     bool blank_differs_ = false;       // !(blank_ == fill_), kept by set_blank / reset
     Cell blank_{};

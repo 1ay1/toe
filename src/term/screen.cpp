@@ -202,6 +202,7 @@ void Screen::scroll_to_abs_row(std::int64_t abs_row, std::int32_t margin) {
 void Screen::resize(Extent size) { resize(size, -1); }
 
 void Screen::resize(Extent size, std::int64_t keep_from) {
+    ring_.normalize();   // a region scroll's rotated rows back in ring order (rowring.hpp)
     if (size == size_ || size.cols <= 0 || size.rows <= 0) {
         if (size == size_) return;
     }
@@ -269,6 +270,7 @@ void Screen::resize(Extent size, std::int64_t keep_from) {
 // What a host observes is exactly what the grid reflow produced, its quirks
 // included: tests/reflow_oracle_test.cpp pins it bit for bit.
 void Screen::reflow(Extent old_size, Extent new_size, std::int64_t keep_from) {
+    ring_.normalize();   // it reads the arena as physical rows
     const std::int32_t ocols = old_size.cols, ncols = new_size.cols, nrows = new_size.rows;
     if (log_.width() != ocols) log_.set_width(ocols);
     const std::int64_t old_hist = static_cast<std::int64_t>(hist_rows());
@@ -1599,14 +1601,14 @@ void Screen::scroll_up(std::int32_t n) {
         return;
     }
 
-    // Restricted vertical region (top/bottom margins): scroll rows within the
-    // region by cell copy. No scrollback (DEC: only a full-screen scroll feeds
-    // scrollback). This is the rare case, so a straightforward copy is fine.
+    // Restricted vertical region (top/bottom margins), or any region on the
+    // alternate screen: no scrollback (DEC: only a full-screen scroll feeds
+    // it). The rows rotate in place (RowRing::rotate_region: their ring
+    // offsets, no cell copied) and the n that come round to the bottom are
+    // blanked -- each its used prefix only (BCE marks it full). Every line of
+    // `yes` in a tmux pane or under a status bar takes this path.
     const Cell blank = blank_cell();
-    // Each row moves its used prefix only, and the vacated rows blank only
-    // theirs (BCE marks them full): a region scroll is O(content), not
-    // O(rows x cols).
-    for (std::int32_t row = scroll_top_; row <= scroll_bottom_ - n; ++row) ring_.copy_view_row(row, row + n);
+    ring_.rotate_view_up(scroll_top_, scroll_bottom_, n);
     for (std::int32_t row = scroll_bottom_ - n + 1; row <= scroll_bottom_; ++row) ring_.blank_view_row(row, blank);
     stamp_range(scroll_top_, scroll_bottom_);
     touch();
@@ -1625,6 +1627,7 @@ void Screen::scroll_up(std::int32_t n) {
 // spill isn't.) A soft row followed by an empty one ends its line there:
 // joined, the two would be one row.
 void Screen::spill_history(std::size_t k) {
+    ring_.normalize();
     k = std::min(k, ring_.scrollback());
     if (k == 0 || on_alt_) return;
     const std::int32_t cols = size_.cols;
