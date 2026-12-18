@@ -3,3 +3,6 @@
 .cache/
 compile_commands.json
 a.out
+/tools/vtdiff/oracle/target/
+/tools/vtdiff/oracle/Cargo.lock
+__pycache__/

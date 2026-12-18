@@ -1,9 +1,27 @@
 // SPDX-License-Identifier: LGPL-2.0-or-later
 //
 // Template implementation of toe::vt::Parser. Included by parser.hpp.
+//
+// The state machine is Paul Williams' DEC parser (vt100.net/emu/dec_ansi_parser)
+// in a UTF-8 terminal:
+//   * text is UTF-8, decoded per Unicode's recommended practice (a maximal
+//     ill-formed subpart becomes one U+FFFD, and the byte that ended it is
+//     read again); a character interrupted by a control, ESC, CAN or SUB is
+//     U+FFFD BEFORE the interruption acts, never joined across it;
+//   * the "anywhere" transitions hold in every state: ESC starts a sequence,
+//     CAN and SUB cancel the one in progress (and are executed);
+//   * a string (OSC, DCS, APC, SOS, PM) ends only at its terminator -- BEL
+//     (OSC), ST as ESC \, 8-bit ST 0x9C where it isn't a UTF-8 continuation,
+//     or ST written as UTF-8 (C2 9C) -- and only then is dispatched; ESC with
+//     anything else, CAN or SUB abandons it; past its limit it is dropped.
+// Fast paths (an ASCII run, a C0, a one-pass CSI, a UTF-8 run, a string
+// payload run) emit exactly what the byte-at-a-time machine would; the tests
+// feed every input both ways.
 
 #ifndef TOE_VT_PARSER_INL
 #define TOE_VT_PARSER_INL
+
+#include <algorithm>
 
 namespace toe::vt {
 
@@ -30,6 +48,11 @@ inline void emit_text(Sink &sink, std::span<const char32_t> text) {
     if constexpr (requires { sink.print_text(text); }) sink.print_text(text);
     else for (const char32_t cp : text) sink(Action{Print{cp}});
 }
+// One decimal digit more, saturating at the cap (no signed overflow, and a
+// huge number reads as the cap, not as whatever its first digits were).
+[[nodiscard]] constexpr int param_digit(int v, std::uint8_t d, int cap) noexcept {
+    return std::min(v * 10 + (d - '0'), cap);   // v <= cap, so v * 10 + 9 can't overflow an int
+}
 } // namespace detail
 
 inline void Parser::clear_csi() noexcept {
@@ -41,6 +64,7 @@ inline void Parser::clear_csi() noexcept {
     intermediates_.clear();
     marker_ = 0;
     private_marker_ = false;
+    ignore_ = false;
 }
 
 template <typename Sink>
@@ -62,7 +86,7 @@ void Parser::csi_dispatch(std::uint8_t final, Sink &sink) {
     sink(Action{d});
 }
 
-// UTF-8 aware handling of a Ground-state byte.
+// UTF-8 aware handling of a printable (>= 0x20, != 0x7F) Ground byte.
 //
 // Validation follows the Unicode standard's definition of well-formed UTF-8
 // (Table 3-7): a decoder must reject overlong encodings, UTF-16 surrogates
@@ -72,16 +96,9 @@ void Parser::csi_dispatch(std::uint8_t final, Sink &sink) {
 template <typename Sink>
 void Parser::ground_byte(std::uint8_t b, Sink &sink) {
     if (utf8_remaining_ > 0) {
-        if ((b & 0xC0) == 0x80) { // continuation byte
-            // Reject as soon as the prefix can't lead anywhere valid, so a bad
-            // sequence costs one U+FFFD rather than silently decoding. The
-            // SECOND byte of the sequence is the one that arrives while the
-            // full count is still outstanding.
-            if (utf8_remaining_ == utf8_need_ && !utf8_second_ok(b)) {
-                sink(Action{Print{U'\uFFFD'}});
-                utf8_remaining_ = 0;
-                return; // the byte was consumed as part of the bad sequence
-            }
+        // A continuation, and (for the second byte) one that can lead
+        // somewhere valid: E0 needs A0..BF, ED 80..9F, F0 90..BF, F4 80..8F.
+        if ((b & 0xC0) == 0x80 && (utf8_remaining_ != utf8_need_ || utf8_second_ok(b))) {
             utf8_cp_ = (utf8_cp_ << 6) | (b & 0x3F);
             if (--utf8_remaining_ == 0) {
                 // U+0080..U+009F are the C1 controls. xterm in UTF-8 mode
@@ -94,7 +111,9 @@ void Parser::ground_byte(std::uint8_t b, Sink &sink) {
             }
             return;
         }
-        // Malformed: emit replacement, fall through to reinterpret `b`.
+        // The character so far is a maximal ill-formed subpart: one U+FFFD.
+        // `b` is not part of it -- it is read again below, on its own (so
+        // E0 80 is two U+FFFD, as Unicode, WHATWG and Rust decode it).
         sink(Action{Print{U'\uFFFD'}});
         utf8_remaining_ = 0;
     }
@@ -126,20 +145,131 @@ void Parser::ground_byte(std::uint8_t b, Sink &sink) {
     }
 }
 
+// --- strings ------------------------------------------------------------------
+
+inline void Parser::release_string() noexcept {
+    str_.clear();
+    if (str_.capacity() > kKeepCapacity) std::string{}.swap(str_);
+    str_esc_ = false;
+    str_drop_ = false;
+    str_utf8_ = 0;
+    str_lead_ = 0;
+}
+
+inline void Parser::begin_string(State s) noexcept {
+    release_string();
+    state_ = s;
+}
+
+inline void Parser::oversize() noexcept {
+    str_drop_ = true;
+    ++oversize_;
+    std::string{}.swap(str_);   // the memory goes now, not when the string ends
+}
+
+// One payload byte: kept by OSC (but not its C0s), DCS and APC; read and
+// dropped by DCS-ignore, SOS and PM.
+inline void Parser::store(std::uint8_t b) {
+    if (state_ == State::OscString ? b < 0x20 : state_ != State::DcsPassthrough && state_ != State::ApcString) return;
+    if (str_drop_) return;
+    if (str_.size() >= limit()) { oversize(); return; }
+    str_.push_back(static_cast<char>(b));
+}
+
+// A run of payload bytes with no special byte in it (string_run's answer).
+inline void Parser::store_run(const std::uint8_t *p, std::size_t n) {
+    if ((state_ == State::OscString || state_ == State::DcsPassthrough || state_ == State::ApcString) && !str_drop_) {
+        if (str_.size() + n > limit()) oversize();
+        else str_.append(reinterpret_cast<const char *>(p), n);
+    }
+    // The UTF-8 shape after the run is fixed by its last four bytes: a lead
+    // further back has been finished or broken by then.
+    if (n >= 4) {
+        str_utf8_ = 0;
+        p += n - 4;
+        n = 4;
+    }
+    for (std::size_t i = 0; i < n; ++i) str_track(p[i]);
+}
+
+template <typename Sink>
+void Parser::end_string(bool bel, Sink &sink) {
+    const State s = state_;
+    state_ = State::Ground;
+    if (!str_drop_) {
+        if (s == State::OscString) sink(Action{OscDispatch{str_, bel}});
+        else if (s == State::DcsPassthrough) sink(Action{DcsDispatch{dcs_prefix_, str_}});
+        else if (s == State::ApcString) sink(Action{ApcDispatch{str_}});
+    }
+    release_string();
+}
+
+template <typename Sink>
+void Parser::string_byte(std::uint8_t b, Sink &sink) {
+    if (str_esc_) {
+        str_esc_ = false;
+        if (b == '\\') { end_string(false, sink); return; }
+        // ESC + anything else: the string is abandoned, undispatched, and
+        // the ESC starts a new sequence with this byte (ECMA-48 5.6, xterm).
+        release_string();
+        state_ = State::Escape;
+        step(b, sink);
+        return;
+    }
+    switch (b) {
+    case 0x1B:
+        str_esc_ = true;
+        return;
+    case 0x18: case 0x1A:   // CAN, SUB: cancelled
+        release_string();
+        state_ = State::Ground;
+        detail::emit_control(sink, b);
+        return;
+    case 0x07:   // BEL ends an OSC (xterm); in a DCS or APC it's payload
+        if (state_ == State::OscString) { end_string(true, sink); return; }
+        break;
+    case 0x9C:
+        if (str_utf8_ == 0) { end_string(false, sink); return; }   // 8-bit ST
+        if (str_utf8_ == 1 && str_lead_ == 0xC2) {                   // U+009C: ST as UTF-8
+            if (!str_drop_ && !str_.empty() && static_cast<std::uint8_t>(str_.back()) == 0xC2) str_.pop_back();
+            end_string(false, sink);
+            return;
+        }
+        break;   // a continuation (\u00dc is C3 9C): payload
+    default:
+        break;
+    }
+    str_track(b);
+    store(b);
+}
+
+// --- the state machine ----------------------------------------------------------
+
 template <typename Sink>
 void Parser::step(std::uint8_t b, Sink &sink) {
-    // ESC (0x1B) aborts most states and restarts a sequence. OSC and DCS
-    // strings are terminated BY ESC (as part of ST, ESC \), so they handle it
-    // themselves rather than aborting.
-    if (b == 0x1B && state_ != State::OscString && state_ != State::DcsPassthrough &&
-        state_ != State::DcsIgnore && state_ != State::ApcString && state_ != State::SosPmString) {
+    // Strings end at their own terminators, ESC, CAN and SUB included.
+    if (in_string()) {
+        string_byte(b, sink);
+        return;
+    }
+    // Anywhere: ESC starts a sequence (abandoning one in progress), CAN and
+    // SUB cancel it. Either ends a half-read UTF-8 character first.
+    if (b == 0x1B) {
+        utf8_abort(sink);
         state_ = State::Escape;
+        return;
+    }
+    if (b == 0x18 || b == 0x1A) {
+        utf8_abort(sink);
+        state_ = State::Ground;
+        detail::emit_control(sink, b);
         return;
     }
 
     switch (state_) {
     case State::Ground:
         if (b < 0x20 || b == 0x7F) {
+            utf8_abort(sink);
             detail::emit_control(sink, b);
         } else {
             ground_byte(b, sink);
@@ -148,49 +278,43 @@ void Parser::step(std::uint8_t b, Sink &sink) {
 
     case State::Escape:
         clear_csi();
-        osc_.clear();
         if (b == '[') {
             state_ = State::CsiEntry;
         } else if (b == ']') {
-            state_ = State::OscString;
+            begin_string(State::OscString);
         } else if (b == 'P') { // DCS (Device Control String)
             dcs_prefix_.clear();
-            dcs_data_.clear();
-            dcs_saw_esc_ = false;
-            params_.clear();
             state_ = State::DcsEntry;
         } else if (b == '_') { // APC (kitty graphics)
-            apc_.clear();
-            apc_saw_esc_ = false;
-            state_ = State::ApcString;
+            begin_string(State::ApcString);
         } else if (b == 'X' || b == '^') { // SOS / PM: a string nobody acts on
-            apc_saw_esc_ = false;
-            state_ = State::SosPmString;
+            begin_string(State::SosPmString);
         } else if (b >= 0x20 && b <= 0x2F) { // intermediate
-            intermediates_.push_back(static_cast<char>(b));
+            collect(b);
             state_ = State::EscapeIntermediate;
         } else if (b >= 0x30 && b <= 0x7E) { // final
             sink(Action{EscDispatch{intermediates_, static_cast<char>(b)}});
             state_ = State::Ground;
         } else if (b < 0x20) {
-            sink(Action{Execute{b}});
+            detail::emit_control(sink, b);
         }
+        // DEL and bytes >= 0x80: ignored
         break;
 
     case State::EscapeIntermediate:
         if (b >= 0x20 && b <= 0x2F) {
-            intermediates_.push_back(static_cast<char>(b));
+            collect(b);
         } else if (b >= 0x30 && b <= 0x7E) {
-            sink(Action{EscDispatch{intermediates_, static_cast<char>(b)}});
+            if (!ignore_) sink(Action{EscDispatch{intermediates_, static_cast<char>(b)}});
             state_ = State::Ground;
         } else if (b < 0x20) {
-            sink(Action{Execute{b}});
+            detail::emit_control(sink, b);
         }
         break;
 
     case State::CsiEntry:
         if (b < 0x20) {
-            sink(Action{Execute{b}});
+            detail::emit_control(sink, b);
         } else if (b >= 0x3C && b <= 0x3F) { // private marker
             private_marker_ = true;
             marker_ = static_cast<char>(b);
@@ -199,19 +323,19 @@ void Parser::step(std::uint8_t b, Sink &sink) {
             state_ = State::CsiParam;
             step(b, sink); // reprocess as a param byte
         } else if (b >= 0x20 && b <= 0x2F) {
-            intermediates_.push_back(static_cast<char>(b));
-            state_ = State::CsiIntermediate;
+            collect(b);
+            state_ = ignore_ ? State::CsiIgnore : State::CsiIntermediate;
         } else if (b >= 0x40 && b <= 0x7E) {
             csi_dispatch(b, sink);
             state_ = State::Ground;
-        } else {
+        } else if (b != 0x7F) { // ':' first, or a byte >= 0x80: malformed
             state_ = State::CsiIgnore;
         }
         break;
 
     case State::CsiParam:
         if (b < 0x20) {
-            sink(Action{Execute{b}});
+            detail::emit_control(sink, b);
         } else if (b >= 0x30 && b <= 0x39) { // digit
             if (!param_started_) {
                 params_.push_back(0);
@@ -219,12 +343,7 @@ void Parser::step(std::uint8_t b, Sink &sink) {
                 param_started_ = true;
             }
             param_digits_ = true;
-            // Clamp instead of overflowing: a child can send arbitrarily many
-            // digits, and signed overflow is UB. xterm caps parameters too, and
-            // every consumer already clamps to the screen, so a saturated value
-            // behaves the same as a huge one.
-            if (params_.back() < kParamMax)
-                params_.back() = params_.back() * 10 + (b - '0');
+            params_.back() = detail::param_digit(params_.back(), b, kParamMax);
         } else if (b == ';' || b == ':') {
             // Close the current param (default 0 if empty) and open a fresh
             // empty slot. ';' starts a new primary parameter; ':' opens a
@@ -240,143 +359,63 @@ void Parser::step(std::uint8_t b, Sink &sink) {
             param_sub_.push_back(sub);
             param_started_ = true; // the freshly-opened slot counts as started
         } else if (b >= 0x20 && b <= 0x2F) {
-            intermediates_.push_back(static_cast<char>(b));
-            state_ = State::CsiIntermediate;
+            collect(b);
+            state_ = ignore_ ? State::CsiIgnore : State::CsiIntermediate;
         } else if (b >= 0x40 && b <= 0x7E) {
             csi_dispatch(b, sink);
             state_ = State::Ground;
-        } else {
+        } else if (b != 0x7F) { // a marker after params, or a byte >= 0x80
             state_ = State::CsiIgnore;
         }
         break;
 
     case State::CsiIntermediate:
         if (b < 0x20) {
-            sink(Action{Execute{b}});
+            detail::emit_control(sink, b);
         } else if (b >= 0x20 && b <= 0x2F) {
-            intermediates_.push_back(static_cast<char>(b));
+            collect(b);
+            if (ignore_) state_ = State::CsiIgnore;
         } else if (b >= 0x40 && b <= 0x7E) {
             csi_dispatch(b, sink);
             state_ = State::Ground;
-        } else {
+        } else if (b != 0x7F) {
             state_ = State::CsiIgnore;
         }
         break;
 
     case State::CsiIgnore:
-        if (b >= 0x40 && b <= 0x7E) {
+        // read to the final byte; C0s still act (Williams' csi_ignore)
+        if (b < 0x20) {
+            detail::emit_control(sink, b);
+        } else if (b >= 0x40 && b <= 0x7E) {
             state_ = State::Ground;
-        }
-        break;
-
-    case State::OscString:
-        // Terminated by BEL (0x07) or ST (ESC \). Replies echo the terminator
-        // the request used (xterm does), so it's recorded with the dispatch.
-        if (b == 0x07) {
-            sink(Action{OscDispatch{osc_, true}});
-            state_ = State::Ground;
-        } else if (b == 0x1B) {
-            marker_ = 1; // "saw ESC in OSC"
-        } else if (marker_ == 1) {
-            marker_ = 0;
-            if (b == '\\') {
-                sink(Action{OscDispatch{osc_, false}});
-                state_ = State::Ground;
-            } else {
-                // ESC + anything else: the string is abandoned and the ESC
-                // starts a new sequence (ECMA-48 5.6, xterm).
-                state_ = State::Escape;
-                step(b, sink);
-            }
-        } else if (b >= 0x20) {
-            osc_.push_back(static_cast<char>(b));
         }
         break;
 
     case State::DcsEntry:
-        // Collect params, intermediates and the final byte that selects the DCS
-        // kind (e.g. "+q" for XTGETTCAP, "$q" for DECRQSS). The prefix is the
-        // intermediate(s) + final; everything after is passthrough data.
-        if ((b >= 0x30 && b <= 0x39) || b == ';' || b == ':' ||
-            (b >= 0x3C && b <= 0x3F)) {
-            dcs_prefix_.push_back(static_cast<char>(b)); // params folded into prefix
-        } else if (b >= 0x20 && b <= 0x2F) {             // intermediate
+        // Params, markers, intermediates and the final byte that selects the
+        // DCS kind ("+q" XTGETTCAP, "$q" DECRQSS, "0;1q" sixel) make the
+        // prefix; everything after the final is the payload.
+        if (b >= 0x20 && b <= 0x3F) {
+            if (dcs_prefix_.size() < kMaxDcsPrefix) dcs_prefix_.push_back(static_cast<char>(b));
+            else begin_string(State::DcsIgnore);
+        } else if (b >= 0x40 && b <= 0x7E) {
             dcs_prefix_.push_back(static_cast<char>(b));
-        } else if (b >= 0x40 && b <= 0x7E) {             // final -> passthrough
-            dcs_prefix_.push_back(static_cast<char>(b));
-            state_ = State::DcsPassthrough;
-        } else if (b == 0x1B) {
-            dcs_saw_esc_ = true;
-            state_ = State::DcsPassthrough;
-        } else {
-            state_ = State::DcsIgnore;
+            begin_string(State::DcsPassthrough);
+        } else if (b == 0x9C) { // 8-bit ST before the final: nothing to dispatch
+            state_ = State::Ground;
+        } else if (b >= 0x80) {
+            begin_string(State::DcsIgnore);
         }
+        // C0 and DEL: ignored
         break;
 
+    case State::OscString:
     case State::DcsPassthrough:
-        if (dcs_saw_esc_) {
-            // Completing ST: ESC \ finishes the DCS.
-            if (b == '\\') {
-                sink(Action{DcsDispatch{dcs_prefix_, dcs_data_}});
-            }
-            dcs_saw_esc_ = false;
-            state_ = State::Ground;
-        } else if (b == 0x1B) {
-            dcs_saw_esc_ = true;
-        } else if (b == 0x9C) { // 8-bit ST
-            sink(Action{DcsDispatch{dcs_prefix_, dcs_data_}});
-            state_ = State::Ground;
-        } else {
-            dcs_data_.push_back(static_cast<char>(b));
-        }
-        break;
-
     case State::DcsIgnore:
-        if (b == 0x1B) {
-            dcs_saw_esc_ = true;
-        } else if (dcs_saw_esc_ && b == '\\') {
-            dcs_saw_esc_ = false;
-            state_ = State::Ground;
-        } else {
-            dcs_saw_esc_ = false;
-        }
-        break;
-
     case State::ApcString:
-        // ESC _ <data> ST. Collect the payload until ST (ESC \ or 8-bit 0x9C).
-        // kitty graphics packets can be large, so this just accumulates bytes.
-        if (apc_saw_esc_) {
-            if (b == '\\') {
-                sink(Action{ApcDispatch{apc_}});
-            }
-            apc_saw_esc_ = false;
-            state_ = State::Ground;
-        } else if (b == 0x1B) {
-            apc_saw_esc_ = true;
-        } else if (b == 0x9C) { // 8-bit ST
-            sink(Action{ApcDispatch{apc_}});
-            state_ = State::Ground;
-        } else {
-            apc_.push_back(static_cast<char>(b));
-        }
-        break;
-
     case State::SosPmString:
-        // ESC X / ESC ^ ... ST: consumed and discarded (ECMA-48 8.3.128/8.3.94).
-        if (apc_saw_esc_) {
-            apc_saw_esc_ = false;
-            if (b == '\\') {
-                state_ = State::Ground;
-            } else { // ESC + other: the string is abandoned, the ESC starts anew
-                state_ = State::Escape;
-                step(b, sink);
-            }
-        } else if (b == 0x1B) {
-            apc_saw_esc_ = true;
-        } else if (b == 0x9C) {
-            state_ = State::Ground;
-        }
-        break;
+        break; // handled by string_byte above
     }
 }
 
@@ -397,7 +436,7 @@ const std::uint8_t *Parser::csi_fast(const std::uint8_t *p, const std::uint8_t *
     for (; q < end; ++q) {
         const std::uint8_t b = *q;
         if (b >= '0' && b <= '9') {
-            if (cur < kParamMax) cur = cur * 10 + (b - '0');
+            cur = detail::param_digit(cur, b, kParamMax);
             started = digits = true;
         } else if (b == ';' || b == ':') {
             params_.push_back(cur);
@@ -426,7 +465,7 @@ const std::uint8_t *Parser::csi_fast(const std::uint8_t *p, const std::uint8_t *
             state_ = State::Ground;
             return q + 1;
         } else {
-            return nullptr;   // intermediates, controls, a nested ESC: the full machine
+            return nullptr;   // intermediates, controls, DEL, a nested ESC: the full machine
         }
     }
     return nullptr;   // split across buffers: the state machine carries it over
@@ -456,9 +495,10 @@ void Parser::feed(std::span<const char> bytes, Sink &&sink) {
                                                         static_cast<std::size_t>(p - run)});
             }
             if (p == end) break;
-            // A C0 control in Ground (CR, LF, BS, HT -- not ESC, which starts a
-            // sequence): no state change, straight to the sink. `yes` and
-            // every line of output is run, CR, LF, run, CR, LF...
+            // A C0 control in Ground (CR, LF, BS, HT; CAN and SUB too, with
+            // nothing to cancel here -- not ESC, which starts a sequence): no
+            // state change, straight to the sink. `yes` and every line of
+            // output is run, CR, LF, run...
             if (*p < 0x20 && *p != 0x1B) {
                 detail::emit_control(sink, *p++);
                 continue;
@@ -474,6 +514,15 @@ void Parser::feed(std::span<const char> bytes, Sink &&sink) {
             // in one pass, not a state-machine step and a Print per byte.
             if (*p >= 0xC2) {
                 if (const std::uint8_t *q = utf8_fast(p, end, sink)) { p = q; continue; }
+            }
+        } else if (in_string() && !str_esc_) {
+            // A string's payload (an image, a clipboard): up to the next byte
+            // that could end it, in one sweep and one append.
+            const std::size_t n = string_run(p, static_cast<std::size_t>(end - p), state_ == State::OscString);
+            if (n > 0) {
+                store_run(p, n);
+                p += n;
+                continue;
             }
         }
         step(*p++, sink);

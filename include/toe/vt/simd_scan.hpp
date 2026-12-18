@@ -171,8 +171,50 @@ TOE_TARGET_SSSE3 inline std::size_t utf8_3byte_ssse3(const std::uint8_t *p, std:
     }
     return n;
 }
-}  // namespace detail
+} // namespace detail
 #endif
+
+// The payload of a string sequence (OSC, DCS, APC, SOS/PM) up to the first
+// byte the parser must look at: ESC (ST or an abandon), CAN, SUB, 0x9C (8-bit
+// ST, unless it's UTF-8), and in an OSC every C0 (BEL ends it, the rest are
+// dropped). Kitty images and OSC 52 clipboards are megabytes of base64: one
+// sweep and one append, not a state-machine step per byte.
+[[nodiscard]] inline bool is_string_special(std::uint8_t b, bool osc) noexcept {
+    return osc ? (b < 0x20 || b == 0x9C) : (b == 0x1B || b == 0x18 || b == 0x1A || b == 0x9C);
+}
+
+[[nodiscard]] inline std::size_t string_run(const std::uint8_t *p, std::size_t n, bool osc) noexcept {
+    std::size_t i = 0;
+#if defined(TOE_SIMD_NEON)
+    const uint8x16_t esc = vdupq_n_u8(0x1B), can = vdupq_n_u8(0x18), sub = vdupq_n_u8(0x1A), st = vdupq_n_u8(0x9C),
+                     c0 = vdupq_n_u8(0x20);
+    for (; i + 16 <= n; i += 16) {
+        const uint8x16_t v = vld1q_u8(p + i);
+        const uint8x16_t bad =
+            osc ? vorrq_u8(vcltq_u8(v, c0), vceqq_u8(v, st))
+                : vorrq_u8(vorrq_u8(vceqq_u8(v, esc), vceqq_u8(v, can)), vorrq_u8(vceqq_u8(v, sub), vceqq_u8(v, st)));
+        const uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(bad), 4)), 0);
+        if (mask != 0) return i + (static_cast<std::size_t>(std::countr_zero(mask)) >> 2);
+    }
+#elif defined(TOE_SIMD_AVX2) || defined(TOE_SIMD_SSE2)
+    // 16 at a time either way: SSE2 is in every AVX2 build
+    const __m128i esc = _mm_set1_epi8(0x1B), can = _mm_set1_epi8(0x18), sub = _mm_set1_epi8(0x1A),
+                  st = _mm_set1_epi8(static_cast<char>(0x9C)), bias = _mm_set1_epi8(static_cast<char>(0x80)),
+                  c0 = _mm_set1_epi8(static_cast<char>(0x20 ^ 0x80));
+    for (; i + 16 <= n; i += 16) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i));
+        const __m128i bad =
+            osc ? _mm_or_si128(_mm_cmplt_epi8(_mm_xor_si128(v, bias), c0), _mm_cmpeq_epi8(v, st))
+                : _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, esc), _mm_cmpeq_epi8(v, can)),
+                               _mm_or_si128(_mm_cmpeq_epi8(v, sub), _mm_cmpeq_epi8(v, st)));
+        const int mask = _mm_movemask_epi8(bad);
+        if (mask != 0) return i + static_cast<std::size_t>(std::countr_zero(static_cast<unsigned>(mask)));
+    }
+#endif
+    for (; i < n; ++i)
+        if (is_string_special(p[i], osc)) return i;
+    return n;
+}
 
 } // namespace toe::vt
 

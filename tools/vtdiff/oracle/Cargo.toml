@@ -1,0 +1,12 @@
+[package]
+name = "vtdiff-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Alacritty's VT parser: the reference toe is diffed against (tools/vtdiff).
+[dependencies]
+vte = "=0.15.0"
+
+[profile.release]
+debug = false

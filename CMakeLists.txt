@@ -59,6 +59,22 @@ if(TOE_SANITIZE)
   add_link_options(-fsanitize=address,undefined)
 endif()
 
+# Coverage-guided fuzzing (clang): libFuzzer targets for the parser, the whole
+# model and the relay framing (tests/fuzz), everything instrumented and run
+# under ASan + UBSan, any UB fatal. Without it the same targets still build as
+# replay binaries that ctest runs over a generated corpus.
+#   cmake -B build-fuzz -DCMAKE_CXX_COMPILER=clang++ -DTOE_FUZZ=ON
+#   build-fuzz/tests/parser_fuzz -dict=tests/fuzz/vt.dict -max_total_time=600 corpus/
+option(TOE_FUZZ "Build the libFuzzer targets (clang; implies ASan + UBSan)" OFF)
+if(TOE_FUZZ)
+  if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR "TOE_FUZZ needs clang (libFuzzer)")
+  endif()
+  add_compile_options(-fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined
+                      -fno-omit-frame-pointer -g)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
 # --- optimisation policy -----------------------------------------------------
 # A terminal is a byte pump: the VT scanner, the UTF-8 decoder and the cell
 # writes are the whole program. Both knobs below were chosen by MEASUREMENT

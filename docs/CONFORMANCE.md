@@ -6,7 +6,7 @@ harnesses in `tools/`; anything not verified is listed as not verified.
 
 ## How it's verified
 
-Five independent methods, because asserting against my own reading of the
+Several independent methods, because asserting against my own reading of the
 code only finds the bugs I already thought of.
 
 **0. esctest2 — the xterm maintainer's conformance suite.**
@@ -69,7 +69,64 @@ run, so a regression can't hide in known noise.
 `tools/utf8_conformance.py` checks the UTF-8 decoder against Python's codec
 over **7482 byte sequences**: every 1- and 2-byte sequence, all 3-byte
 sequences with plausible leads, the F0..F7 4-byte range, and Markus Kuhn's
-published stress vectors. Currently 0 mismatches.
+published stress vectors. The comparison is exact, U+FFFD count included
+(toe replaces each maximal ill-formed subpart, Unicode 3.9's recommended
+practice, as Python does); the one deliberate difference, C1 controls
+written as UTF-8 (dropped, as xterm does), is encoded in the harness.
+Currently 0 mismatches.
+
+**2b. Differential parsing against Alacritty's parser.**
+`tools/vtdiff` feeds the same streams to toe's parser and to
+[vte](https://github.com/alacritty/vte) 0.15 (Alacritty's, the closest
+faithful implementation of Williams' DEC parser) and compares every action:
+prints, executes, CSI/ESC dispatches with their parameters, OSC and DCS
+strings. The streams come from a VT grammar -- every sequence kind -- with
+the damage real streams carry: sequences cut short, C0s / ESC / CAN / SUB /
+DEL inside them, strings abandoned, UTF-8 broken and interrupted. toe is fed
+in random chunks.
+
+```sh
+python3 tools/vtdiff/run.py --n 400000     # needs cargo and a C++23 compiler
+```
+
+The few places toe differs on purpose (a cut OSC/DCS is never dispatched; a
+raw C1 byte is U+FFFD in a UTF-8 terminal; APC exists; 8-bit ST inside a
+string; DCS payload bytes >= 0x80 kept) are listed and normalised in the
+harness, each with its reason. Current state: **310,519 streams compared, 0
+differ**. Pointed at the parser as it was before this harness existed
+(`--include`), it reports 12,240 of 15,500 differing -- the defects below.
+It also found a bug in vte itself: a UTF-8 character split across two
+`advance()` calls, followed by more text, loses the text after it
+(`advance_partial_utf8` returns every valid byte it copied as consumed but
+prints only the first character), so the harness feeds vte a byte at a time.
+
+**2c. Coverage-guided fuzzing.** `tests/fuzz` has three libFuzzer targets,
+built with `-DTOE_FUZZ=ON` (clang), everything instrumented and run under
+ASan + UBSan with any UB fatal:
+
+- `parser_fuzz` -- the actions are identical fed whole, at random cuts and a
+  byte at a time (every fast path is exactly the state machine); nothing
+  printed is a C1, a surrogate or out of range; params and caps hold; small
+  string limits keep the oversize path in reach
+- `screen_fuzz` -- the whole model driven by a script of output and resizes
+  (1x1 included); after every step the invariants hold: cursor in range,
+  rows the right width, and no half glyph -- every lead has its spacer and
+  every spacer its lead
+- `sequence_fuzz` -- the relay framing never gives a wrong length, however
+  the stream is cut
+
+```sh
+cmake -S . -B build-fuzz -DCMAKE_CXX_COMPILER=clang++ -DTOE_FUZZ=ON
+cmake --build build-fuzz -j
+build-fuzz/tests/screen_fuzz -dict=tests/fuzz/vt.dict -jobs=8 -workers=8 corpus/
+```
+
+Without libFuzzer the same targets build as replay binaries that ctest runs
+over a generated corpus and over `tests/fuzz/regressions/` -- every input a
+fuzzer ever broke toe with, kept so it stays fixed. Three 15-minute rounds
+on 6-11 cores: the first two found the screen bugs below (a heap overflow
+among them); the third, after the fixes, found nothing. The parser (~10M
+executions) and the framing (~36M) never produced a crash.
 
 **3. Sanitizers over adversarial input.**
 A terminal parses bytes from an untrusted child, so an out-of-bounds cell
@@ -113,10 +170,33 @@ Current line coverage: `sbquery.cpp` 98%, `graphics.cpp` 98%, `parser.inl` 97%,
 ## Implemented
 
 ### Parsing
-Williams DEC state machine. CAN/SUB abort a sequence; ESC mid-sequence
-restarts it; C0 controls are executed mid-sequence rather than printed; DEL is
-ignored; parameters saturate rather than overflow; OSC/DCS/APC/PM/SOS payloads
-never reach the grid, terminated or not.
+Williams DEC state machine in a UTF-8 terminal (`include/toe/vt/parser.inl`):
+
+- **Anywhere transitions** hold in every state: ESC starts a sequence
+  (abandoning one in progress); CAN and SUB cancel it and are executed; C0
+  controls inside a sequence are executed, also while one is being ignored;
+  DEL is ignored.
+- **UTF-8** is decoded per Unicode: overlongs, surrogates and > U+10FFFF are
+  rejected, each maximal ill-formed subpart is one U+FFFD and the byte that
+  ended it is read again. A character interrupted by a control, ESC, CAN or
+  SUB becomes U+FFFD *before* the interruption acts -- its continuation can
+  never be joined to it across another action (`C3 ESC[m A9` is not ©). A
+  character split across reads still decodes. C1 controls written as UTF-8
+  are dropped (xterm).
+- **Strings** (OSC, DCS, APC, SOS, PM) end only at a terminator: BEL (OSC),
+  ST as ESC \\, 8-bit ST 0x9C where it isn't a UTF-8 continuation (so Ü,
+  C3 9C, in a title is text), or ST written as UTF-8 (C2 9C). Only then are
+  they dispatched: ESC with anything else, CAN or SUB abandons the string,
+  and that byte is read again as the start of what follows. Payloads never
+  reach the grid.
+- **Bounded**: parameters saturate at 65535 and past 64 are read and
+  dropped; more than 2 intermediates or a DCS header over 32 bytes makes the
+  sequence malformed (read to its end, ignored); an OSC past 8 MiB or a DCS /
+  APC past 64 MiB (`Parser::set_limits`) is dropped -- its memory freed at
+  once, the rest read to its terminator, never dispatched half -- and a big
+  string's buffer is released when it ends.
+- The relay framing (`toe/vt/sequence.hpp`) cuts streams where the parser
+  does: the same terminators, 8-bit ST included.
 
 ### Cursor and editing
 CUU CUD CUF CUB CNL CPL CHA CUP HVP HPA HPR VPA VPR CHT CBT HT HTS TBC ·
@@ -307,3 +387,21 @@ the code and declaring it correct:
 | C1 controls sent as UTF-8 (U+0080–U+009F) were printed | esctest2 8-bit tests |
 | OSC replies always ended in ST, even for a BEL-terminated query | esctest2 |
 | reflow_oracle golden was recorded on another stdlib (`std::uniform_int_distribution` output is implementation-defined), so the test failed on Linux from the commit that added it | bisect |
+| A UTF-8 character survived a control or a whole escape sequence and joined the byte after it (`C3 ESC[m A9` printed ©; `C3 LF A9` printed LF then ©) | external review; vtdiff |
+| CAN/SUB inside a CSI executed but didn't cancel it: `CSI 1;2 CAN 3m` read as `CSI 1;23m` | vtdiff |
+| DEL inside a CSI aborted the sequence (it is ignored) | vtdiff |
+| C0 controls inside an ignored CSI were swallowed | vtdiff |
+| ESC + anything but `\\` inside a DCS or APC swallowed that byte (`ESC P … ESC [31m` printed `31m`) | parser_hardening test |
+| 8-bit ST never ended an OSC (everything after it went into the title) | external review |
+| A raw 0x9C ended a DCS/APC even as a UTF-8 continuation: a DCS carrying Ü was cut, its tail printed as text | parser_hardening test |
+| OSC, DCS and APC payloads, the DCS prefix and the intermediates grew without bound | external review |
+| Parameters were capped only after passing 65535 (`99999999` read as 99999) | vtdiff |
+| A rejected second UTF-8 byte was swallowed with the lead (one U+FFFD for two maximal subparts) | utf8_conformance, exact |
+| **Heap buffer overflow**: a wide glyph on a one-column line wrapped to the same column and wrote its spacer past the end of the row | screen_fuzz + ASan |
+| A grid one column wide can't hold a wide glyph, and reflow through it lost cells; the grid is now never narrower than 2 columns (Alacritty's MIN_COLUMNS) | screen_fuzz invariant |
+| EL / ED / ECH starting or ending inside a wide glyph left its other half (the fast, unprotected path) | screen_fuzz invariant |
+| ICH / DCH could split a wide glyph, leaving a lone lead or spacer | screen_fuzz invariant |
+| A wide glyph wrapping from the cursor on a spacer blanked the spacer and orphaned its lead | screen_fuzz invariant |
+| One ASCII character written over a wide glyph's lead by the single-character fast path (after malformed UTF-8) orphaned its spacer | screen_fuzz invariant |
+| Margin-confined scrolls, IL/DL, DECCRA and DECERA split a wide glyph straddling the box's edge; DECERA's edge cleanup could half-erase a protected glyph | screen_fuzz invariant |
+| reflow_oracle's digest depended on the compiler: two RNG draws as operands of one `+` chain are unsequenced, and gcc and clang drew them in opposite orders | clang + sanitizer build |

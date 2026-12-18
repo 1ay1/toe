@@ -9,6 +9,13 @@ add_executable(parser_test parser_test.cpp)
 target_link_libraries(parser_test PRIVATE toe::toe)
 add_test(NAME parser COMMAND parser_test)
 
+# Hostile input: UTF-8 interrupted by controls, oversize strings, 8-bit ST,
+# the anywhere transitions -- and the fast paths equal to the state machine at
+# every chunking, over random streams that include strings.
+add_executable(parser_hardening_test parser_hardening_test.cpp)
+target_link_libraries(parser_hardening_test PRIVATE toe::toe)
+add_test(NAME parser_hardening COMMAND parser_hardening_test)
+
 add_executable(screen_test screen_test.cpp)
 target_link_libraries(screen_test PRIVATE toe::toe)
 add_test(NAME screen COMMAND screen_test)
@@ -75,6 +82,27 @@ add_executable(fuzz_test fuzz_test.cpp)
 target_link_libraries(fuzz_test PRIVATE toe::toe)
 add_test(NAME fuzz COMMAND fuzz_test)
 set_tests_properties(fuzz PROPERTIES TIMEOUT 300)
+
+# The libFuzzer targets (tests/fuzz): the parser (chunking-invariant, in
+# range), the whole model (invariants after every op, resizes included) and
+# the relay framing (a sequence's length never changes as bytes arrive).
+# Always built as replay binaries run by ctest; with -DTOE_FUZZ=ON also as
+# coverage-guided fuzzers.
+foreach(_t parser screen sequence)
+  add_executable(${_t}_fuzz_replay fuzz/${_t}_fuzz.cpp fuzz/replay_main.cpp)
+  target_link_libraries(${_t}_fuzz_replay PRIVATE toe::toe)
+  add_test(NAME ${_t}_fuzz_replay COMMAND ${_t}_fuzz_replay)
+  set_tests_properties(${_t}_fuzz_replay PROPERTIES TIMEOUT 300)
+  # every input a fuzzer ever broken toe with, kept: it must stay fixed
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/regressions/${_t})
+    add_test(NAME ${_t}_fuzz_regressions COMMAND ${_t}_fuzz_replay ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/regressions/${_t})
+  endif()
+  if(TOE_FUZZ)
+    add_executable(${_t}_fuzz fuzz/${_t}_fuzz.cpp)
+    target_link_libraries(${_t}_fuzz PRIVATE toe::toe)
+    target_link_options(${_t}_fuzz PRIVATE -fsanitize=fuzzer)
+  endif()
+endforeach()
 
 # The damage keys (row_version, history_epoch) never hold still over a change:
 # every cache built on them (hand's row memo, the minimap) relies on it.

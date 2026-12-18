@@ -13,7 +13,9 @@
 // Framing follows ECMA-48 / DEC, as the parser does: CSI ends at a final
 // byte 0x40-0x7E; OSC ends at BEL or ST; DCS / APC / PM / SOS end at ST; an
 // ESC-intermediate sequence ends at its final byte 0x30-0x7E; anything else
-// is ESC plus one byte. sequence_length() is incremental: a prefix of a
+// is ESC plus one byte. ST is ESC \, the 8-bit 0x9C where it isn't inside a
+// UTF-8 character (Ü is C3 9C), or C2 9C (ST written as UTF-8); CAN and SUB
+// cancel a string. sequence_length() is incremental: a prefix of a
 // sequence is "incomplete" (0), never a wrong length, so a stream split
 // across reads is cut at the same places as the stream read whole.
 //
@@ -65,11 +67,24 @@ inline constexpr std::size_t kMaxEsc = 64;
         return 0;
     }
     if (opens_string(k)) {
+        unsigned utf8 = 0;        // continuation bytes the current UTF-8 character still has
+        unsigned char lead = 0;
         for (std::size_t i = 2; i < s.size(); ++i) {
-            if (k == ']' && s[i] == '\a') return i + 1;
-            if (s[i] == '\x1b') {
+            const auto c = static_cast<unsigned char>(s[i]);
+            if (k == ']' && c == '\a') return i + 1;
+            if (c == 0x1b) {
                 if (i + 1 >= s.size()) return 0;
                 return s[i + 1] == '\\' ? i + 2 : i;  // an ESC that isn't ST abandons the string
+            }
+            if (c == 0x18 || c == 0x1a) return i;  // CAN / SUB: cancelled (passed on, the terminal acts on it)
+            if (c == 0x9c && (utf8 == 0 || (utf8 == 1 && lead == 0xc2))) return i + 1;  // 8-bit ST
+            if (c >= 0xc2 && c <= 0xf4) {
+                utf8 = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : 1;
+                lead = c;
+            } else if ((c & 0xc0) == 0x80 && utf8 > 0) {
+                --utf8;
+            } else {
+                utf8 = 0;
             }
         }
         return s.size() > kMaxString ? s.size() : 0;
@@ -190,7 +205,8 @@ struct Csi {
         // only a properly ended OSC asks anything
         std::string_view body = seq.substr(2);
         if (body.ends_with('\a')) body.remove_suffix(1);
-        else if (body.ends_with("\x1b\\")) body.remove_suffix(2);
+        else if (body.ends_with("\x1b\\") || body.ends_with("\xc2\x9c")) body.remove_suffix(2);
+        else if (body.ends_with('\x9c')) body.remove_suffix(1);
         else return false;
         const int code = param(body.substr(0, body.find(';')), 0, -1);
         return (code == 4 || (code >= 10 && code <= 19) || code == 52) && body.find('?') != std::string_view::npos;

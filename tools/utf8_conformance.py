@@ -6,11 +6,15 @@ Python's UTF-8 decoder with errors="replace" implements the Unicode standard's
 well-formed byte-sequence definition (Table 3-7) including overlong, surrogate
 and out-of-range rejection. That makes it a strong oracle.
 
-We only compare the SET of codepoints produced, not the count of U+FFFD, since
-the standard permits a decoder latitude in how many replacements it emits for a
-given bad run ("maximal subpart" is recommended, not required). What must never
-happen: a malformed sequence decoding to a real codepoint, or a valid sequence
-failing to decode.
+The comparison is exact, U+FFFD count included: toe replaces each maximal
+ill-formed subpart with one U+FFFD and reads the byte that ended it again --
+Unicode's recommended practice (3.9), which Python's codec implements too.
+What must never happen: a malformed sequence decoding to a real codepoint, a
+valid sequence failing to decode, or a bad run eating a good character.
+
+One deliberate difference: U+0080..U+009F (the C1 controls) written as UTF-8
+are dropped by toe, as xterm does in UTF-8 mode -- never printed, never acted
+on -- so they're removed from Python's side before comparing.
 
 Usage:  tools/utf8_conformance.py /path/to/toe_dump
 """
@@ -28,18 +32,13 @@ def toe_text(dump_bin, raw):
 
 
 def py_text(raw):
-    return raw.decode("utf-8", "replace").rstrip(" ").encode("utf-8")
+    s = raw.decode("utf-8", "replace")
+    s = "".join(ch for ch in s if not 0x80 <= ord(ch) <= 0x9F)   # C1 as UTF-8: dropped (xterm)
+    return s.rstrip(" ").encode("utf-8")
 
 
 def norm(b):
-    """Collapse runs of U+FFFD so replacement-count latitude isn't a failure."""
-    s = b.decode("utf-8", "replace")
-    out = []
-    for ch in s:
-        if ch == "\ufffd" and out and out[-1] == "\ufffd":
-            continue
-        out.append(ch)
-    return "".join(out)
+    return b.decode("utf-8", "replace")
 
 
 def main():

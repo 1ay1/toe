@@ -93,6 +93,20 @@ using Action =
     std::variant<Print, PrintRun, Execute, CsiDispatch, EscDispatch, OscDispatch, DcsDispatch,
                  ApcDispatch>;
 
+// How long a string sequence (OSC, DCS, APC) may grow. The bytes come from an
+// untrusted child, so none may make the parser hold unbounded memory: past
+// its limit a string's payload is freed at once, the rest of it is read and
+// dropped up to its terminator, and it is never dispatched (a cut OSC 52 or
+// image would be wrong, not short). Each is far above real use: OSC 52
+// carries a clipboard (8 MiB of base64 is 6 MiB of text), DCS a sixel
+// picture, APC a kitty graphics chunk (4 KiB by the protocol; a client that
+// doesn't chunk still fits).
+struct StringLimits {
+    std::size_t osc = std::size_t{8} << 20;
+    std::size_t dcs = std::size_t{64} << 20;
+    std::size_t apc = std::size_t{64} << 20;
+};
+
 // --- the parser ------------------------------------------------------------
 class Parser {
 public:
@@ -101,6 +115,19 @@ public:
     // so streaming works with arbitrary chunk boundaries.
     template <typename Sink>
     void feed(std::span<const char> bytes, Sink &&sink);
+
+    void set_limits(const StringLimits &l) noexcept { limits_ = l; }
+    [[nodiscard]] const StringLimits &limits() const noexcept { return limits_; }
+    /// Strings dropped for passing their limit, since construction.
+    [[nodiscard]] std::uint64_t oversize_strings() const noexcept { return oversize_; }
+
+    // Fixed caps on the small parts of a sequence (more is malformed: the
+    // sequence is read to its end and ignored, as DEC and xterm do).
+    static constexpr std::size_t kMaxIntermediates = 2;   // ESC $ ( C, CSI ? Ps $ p
+    static constexpr std::size_t kMaxDcsPrefix = 32;      // params + intermediates + final
+    // A string buffer that grew past this is released once its string ends,
+    // so one big paste or picture doesn't pin its memory for the session.
+    static constexpr std::size_t kKeepCapacity = std::size_t{64} << 10;
 
 private:
     enum class State : std::uint8_t {
@@ -125,6 +152,53 @@ private:
 
     template <typename Sink>
     void ground_byte(std::uint8_t b, Sink &sink);
+
+    // A multi-byte character interrupted (by a control, ESC, CAN/SUB) ends
+    // there as U+FFFD, before the interruption acts: its continuation bytes
+    // can never be joined to it across another action.
+    template <typename Sink>
+    void utf8_abort(Sink &sink) {
+        if (utf8_remaining_ > 0) {
+            utf8_remaining_ = 0;
+            sink(Action{Print{U'\uFFFD'}});
+        }
+    }
+
+    // --- strings: OSC, DCS passthrough / ignore, APC, SOS / PM ----------------
+    [[nodiscard]] bool in_string() const noexcept {
+        return state_ == State::OscString || state_ == State::DcsPassthrough || state_ == State::DcsIgnore ||
+               state_ == State::ApcString || state_ == State::SosPmString;
+    }
+    void begin_string(State s) noexcept;
+    void release_string() noexcept;
+    template <typename Sink>
+    void string_byte(std::uint8_t b, Sink &sink);
+    template <typename Sink>
+    void end_string(bool bel, Sink &sink);
+    void store(std::uint8_t b);
+    void store_run(const std::uint8_t *p, std::size_t n);
+    [[nodiscard]] std::size_t limit() const noexcept {
+        return state_ == State::OscString ? limits_.osc : state_ == State::ApcString ? limits_.apc : limits_.dcs;
+    }
+    void oversize() noexcept;
+    // The shape of the UTF-8 in a string (no validation): how many
+    // continuation bytes the current character still has, and its lead. A
+    // 0x9C is 8-bit ST only where it can't be a continuation (Ü is C3 9C).
+    void str_track(std::uint8_t b) noexcept {
+        if (b >= 0xC2 && b <= 0xF4) {
+            str_utf8_ = static_cast<std::uint8_t>(b >= 0xF0 ? 3 : b >= 0xE0 ? 2 : 1);
+            str_lead_ = b;
+        } else if ((b & 0xC0) == 0x80 && str_utf8_ > 0) {
+            --str_utf8_;
+        } else {
+            str_utf8_ = 0;
+        }
+    }
+
+    void collect(std::uint8_t b) {
+        if (intermediates_.size() < kMaxIntermediates) intermediates_.push_back(static_cast<char>(b));
+        else ignore_ = true;
+    }
 
     void clear_csi() noexcept;
     template <typename Sink>
@@ -190,18 +264,17 @@ private:
     std::string intermediates_{};
     char marker_{0};
     bool private_marker_{false};
+    bool ignore_{false};                     // too many intermediates: read to the end, not dispatched
 
-    // OSC accumulation
-    std::string osc_{};
-
-    // DCS accumulation
-    std::string dcs_prefix_{}; // intermediates + final selecting the DCS kind
-    std::string dcs_data_{};   // payload until ST
-    bool dcs_saw_esc_{false};  // saw ESC inside DCS (waiting for the ST '\\')
-
-    // APC accumulation (kitty graphics: ESC _ ... ST)
-    std::string apc_{};
-    bool apc_saw_esc_{false};
+    // The string being read (one at a time: OSC, DCS or APC payload)
+    std::string str_{};
+    std::string dcs_prefix_{};   // DCS params + intermediates + final ("+q", "$q", "0;1q")
+    bool str_esc_{false};        // saw ESC: ST if '\\' follows, else the string is abandoned
+    bool str_drop_{false};       // past its limit: read to its end, never dispatched
+    std::uint8_t str_utf8_{0};
+    std::uint8_t str_lead_{0};
+    StringLimits limits_{};
+    std::uint64_t oversize_{0};
 
     // UTF-8 decoding of printable text in Ground.
     char32_t utf8_cp_{0};
