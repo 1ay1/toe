@@ -487,14 +487,49 @@ void Parser::feed(std::span<const char> bytes, Sink &&sink) {
 // (with its U+FFFD, or its carry-over to the next buffer).
 template <typename Sink>
 const std::uint8_t *Parser::utf8_fast(const std::uint8_t *p, const std::uint8_t *end, Sink &sink) {
-    char32_t buf[128];
+    char32_t buf[512];
     std::size_t n = 0;
     bool any = false;
     while (p < end) {
         const std::uint8_t b = *p;
+        char32_t cp;
+        // The usual non-ASCII text (CJK, Hangul, box drawing, most symbols):
+        // three bytes, checked and decoded from one 4-byte load.
+        if constexpr (std::endian::native == std::endian::little) {
+            if (b - 0xE0u < 0x10u && end - p >= 4) {
+#if TOE_ISA_SSSE3_DISPATCH
+                // a long run of them: four at a time
+                if (end - p >= 16 && std::size(buf) - n >= 4 && toe::cpu_has_ssse3()) {
+                    const std::size_t k = detail::utf8_3byte_ssse3(p, static_cast<std::size_t>(end - p), buf + n, std::size(buf) - n);
+                    if (k > 0) {
+                        p += 3 * k;
+                        n += k;
+                        if (n == std::size(buf)) {
+                            detail::emit_text(sink, std::span<const char32_t>{buf, n});
+                            n = 0;
+                            any = true;
+                        }
+                        continue;
+                    }
+                }
+#endif
+                std::uint32_t v;
+                std::memcpy(&v, p, sizeof v);
+                if ((v & 0x00C0C000u) != 0x00808000u) break;   // not two continuations
+                cp = ((v & 0x0Fu) << 12) | ((v >> 2) & 0xFC0u) | ((v >> 16) & 0x3Fu);
+                if (cp < 0x800 || cp - 0xD800u < 0x800u) break;   // overlong, surrogate
+                p += 3;
+                buf[n++] = cp;
+                if (n == std::size(buf)) {
+                    detail::emit_text(sink, std::span<const char32_t>{buf, n});
+                    n = 0;
+                    any = true;
+                }
+                continue;
+            }
+        }
         if (b < 0xC2 || b > 0xF4) break;
         const auto left = end - p;
-        char32_t cp;
         if (b < 0xE0) {
             if (left < 2 || (p[1] & 0xC0) != 0x80) break;
             cp = (static_cast<char32_t>(b & 0x1F) << 6) | (p[1] & 0x3Fu);

@@ -45,6 +45,9 @@
 #include <emmintrin.h>
 #define TOE_SIMD_SSE2 1
 #endif
+#if TOE_ISA_SSSE3_DISPATCH
+#include <tmmintrin.h>   // SSSE3, used only behind a run-time check (utf8_3byte_ssse3)
+#endif
 
 namespace toe::vt {
 
@@ -131,6 +134,45 @@ namespace toe::vt {
     }
     return n;
 }
+
+// Runs of three-byte UTF-8 (CJK, Hangul, kana, box drawing, most symbols):
+// four scalars a step from one 16-byte load, checked as the scalar decoder
+// checks them (a lead E0..EF and two continuations each, no overlong form,
+// no surrogate). Decodes whole steps of 4 into out[0, room) while every
+// byte checks out and 16 bytes are there to load; returns how many scalars
+// (3 bytes each). SSSE3 (pshufb) is picked at run time, so the binary still
+// runs on the plain x86-64 baseline.
+#if TOE_ISA_SSSE3_DISPATCH
+namespace detail {
+TOE_TARGET_SSSE3 inline std::size_t utf8_3byte_ssse3(const std::uint8_t *p, std::size_t len, char32_t *out,
+                                                                     std::size_t room) noexcept {
+    const auto b = [](int v) { return static_cast<char>(v); };
+    const __m128i mask = _mm_setr_epi8(b(0xF0), b(0xC0), b(0xC0), b(0xF0), b(0xC0), b(0xC0), b(0xF0), b(0xC0), b(0xC0),
+                                       b(0xF0), b(0xC0), b(0xC0), 0, 0, 0, 0);
+    const __m128i want = _mm_setr_epi8(b(0xE0), b(0x80), b(0x80), b(0xE0), b(0x80), b(0x80), b(0xE0), b(0x80), b(0x80),
+                                       b(0xE0), b(0x80), b(0x80), 0, 0, 0, 0);
+    // each scalar's bytes into a 32-bit lane, lead highest: lead<<16 | c1<<8 | c2
+    const __m128i shuf = _mm_setr_epi8(2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1);
+    const __m128i m6 = _mm_set1_epi32(0x3F), m12 = _mm_set1_epi32(0xFC0), m16 = _mm_set1_epi32(0xF000);
+    const __m128i lo = _mm_set1_epi32(0x800), sur_mask = _mm_set1_epi32(0xF800), sur = _mm_set1_epi32(0xD800);
+    std::size_t n = 0;
+    while (len >= 16 && room - n >= 4) {
+        const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(x, mask), want)) != 0xFFFF) break;
+        const __m128i l = _mm_shuffle_epi8(x, shuf);
+        const __m128i cp = _mm_or_si128(_mm_or_si128(_mm_and_si128(l, m6), _mm_and_si128(_mm_srli_epi32(l, 2), m12)),
+                                        _mm_and_si128(_mm_srli_epi32(l, 4), m16));
+        const __m128i bad = _mm_or_si128(_mm_cmplt_epi32(cp, lo), _mm_cmpeq_epi32(_mm_and_si128(cp, sur_mask), sur));
+        if (_mm_movemask_epi8(bad) != 0) break;
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(out + n), cp);
+        n += 4;
+        p += 12;
+        len -= 12;
+    }
+    return n;
+}
+}  // namespace detail
+#endif
 
 } // namespace toe::vt
 

@@ -47,6 +47,23 @@
 #if !defined(__GNUC__) && !defined(__clang__) && TOE_ISA_SSE2
 #include <xmmintrin.h>
 #endif
+// GCC or clang: they take a per-function ISA (target attribute) and answer
+// a run-time CPU question (__builtin_cpu_supports). Always defined, 0 or 1.
+#if defined(__GNUC__) || defined(__clang__)
+#define TOE_CC_GNU 1
+#else
+#define TOE_CC_GNU 0
+#endif
+// SSSE3 code compiled per function and called behind cpu_has_ssse3(), so
+// the binary still runs on the x86-64 baseline (the UTF-8 run decoder,
+// vt/simd_scan.hpp). TOE_TARGET_SSSE3 marks such a function.
+#if TOE_ISA_SSE2 && TOE_CC_GNU && !defined(TOE_FORCE_SCALAR)
+#define TOE_ISA_SSSE3_DISPATCH 1
+#define TOE_TARGET_SSSE3 __attribute__((target("ssse3")))
+#else
+#define TOE_ISA_SSSE3_DISPATCH 0
+#define TOE_TARGET_SSSE3
+#endif
 
 namespace toe {
 /// A hint that the cache line at `p` is about to be written. The one place
@@ -57,6 +74,18 @@ inline void prefetch_for_write([[maybe_unused]] const void *p) noexcept {
     __builtin_prefetch(p, 1, 3);  // (for write, kept: the next line is written right after)
 #elif TOE_ISA_SSE2
     _mm_prefetch(static_cast<const char *>(p), _MM_HINT_NTA);
+#endif
+}
+/// Does this CPU run SSSE3 (TOE_ISA_SSSE3_DISPATCH code)? Asked once.
+inline bool cpu_has_ssse3() noexcept {
+#if TOE_ISA_SSSE3_DISPATCH
+    static const bool yes = [] {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("ssse3") != 0;
+    }();
+    return yes;
+#else
+    return false;
 #endif
 }
 } // namespace toe

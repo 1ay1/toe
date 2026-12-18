@@ -10,6 +10,10 @@
 #include <cstdio>
 #include <clocale>
 #include <cwchar>
+#include "toe/core/target.hpp"
+#if TOE_ISA_SSE2
+#include <emmintrin.h>
+#endif
 
 namespace toe::term {
 
@@ -850,22 +854,90 @@ void Screen::put_text(std::span<const char32_t> text) {
         // before the run overwrites the spacer).
         const bool orphan_lead = row[c0].width == 0 && c0 > 0 && row[c0 - 1].width == 2;
         const Cell tmpl{U' ', pen_, 1, 0, cur_link_};
+        // The three widths' cells as words, built once a span: a glyph is
+        // three 8-byte stores with its code point merged into the first (a
+        // template patched in place is a 4-byte store then a 24-byte reload,
+        // which can't be store-forwarded: ~12 cycles a cell).
+        static_assert(offsetof(Cell, cp) == 0 && sizeof(Cell) == 3 * sizeof(std::uint64_t));
+        std::uint64_t one[3], two[3], pad[3];
+        {
+            Cell t = tmpl;
+            std::memcpy(one, &t, sizeof one);
+            t.width = 2;
+            std::memcpy(two, &t, sizeof two);
+            t.width = 0;
+            std::memcpy(pad, &t, sizeof pad);
+        }
+        const std::uint64_t hi = one[0] & ~std::uint64_t{0xffffffff};
+#if TOE_ISA_SSE2
+        // ...and as 16-byte lanes: a wide glyph (its lead and spacer, 48
+        // bytes) is three stores, a narrow one a store and a half.
+        const __m128i one01 = _mm_set_epi64x(static_cast<long long>(one[1]), static_cast<long long>(hi));
+        const __m128i two01 = _mm_set_epi64x(static_cast<long long>(two[1]), static_cast<long long>(hi));
+        const __m128i two2pad0 = _mm_set_epi64x(static_cast<long long>(pad[0]), static_cast<long long>(two[2]));
+        const __m128i pad12 = _mm_set_epi64x(static_cast<long long>(pad[2]), static_cast<long long>(pad[1]));
+#endif
         std::int32_t c = c0;
         bool wide = false;
         while (i < n) {
             const char32_t cp = text[i];
-            if (grapheme_clusters_ && cp >= 0x300 && grapheme::may_continue(cp)) break;
-            const int w = char_width(cp);
-            if (w == 0 || c + w > right) break;
-            Cell &cell = row[c];
-            cell = tmpl;
-            cell.cp = cp;
-            if (w == 2) {
-                cell.width = 2;
-                row[c + 1] = tmpl;
-                row[c + 1].width = 0;
-                wide = true;
+            int w;
+            if (cp - 0x4E00u < 0x5200u) {
+                w = 2;   // CJK Unified Ideographs: wide, and every one starts a cluster
+            } else if (cp - 0xAC00u < 11172u && c > c0 && text[i - 1] - 0xAC00u < 11172u) {
+                w = 2;   // a Hangul syllable after one this loop wrote: wide, its own cluster (GB6-8)
+            } else {
+                // A codepoint that may continue a cluster (a Hangul syllable,
+                // a mark): when the cluster before it is a lone base (one this
+                // loop just wrote, or a cell without marks) the pair decides
+                // here, as join_cluster would -- a Korean flood stays on this
+                // path instead of a put() and a cluster walk per glyph.
+                if (grapheme_clusters_ && cp >= 0x300 && grapheme::may_continue(cp)) {
+                    char32_t base = 0;
+                    if (c > c0) base = text[i - 1];
+                    else if (c0 > 0) {
+                        const Cell *t = &row[c0 - 1];
+                        if (t->width == 0 && c0 > 1) --t;
+                        if (t->width != 0) {
+                            if (t->marks != 0) break;   // a cluster with marks: put() walks it
+                            base = t->cp;
+                        }
+                    }
+                    // (a Hangul syllable after a syllable: never one cluster)
+                    const bool syllables = cp - 0xAC00u < 11172u && base - 0xAC00u < 11172u;
+                    if (base != 0 && !syllables && grapheme::continues(base, {}, cp)) break;
+                }
+                w = char_width(cp);
+                if (w == 0) break;
             }
+            if (c + w > right) break;
+            auto *dst = reinterpret_cast<unsigned char *>(row + c);
+#if TOE_ISA_SSE2
+            const __m128i g = _mm_cvtsi32_si128(static_cast<int>(cp));
+            if (w == 2) {
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), _mm_or_si128(two01, g));
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + 16), two2pad0);
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + 32), pad12);
+                wide = true;
+            } else {
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), _mm_or_si128(one01, g));
+                std::memcpy(dst + 16, &one[2], 8);
+            }
+#else
+            const std::uint64_t w0 = hi | static_cast<std::uint32_t>(cp);
+            std::memcpy(dst, &w0, 8);
+            if (w == 2) {
+                std::memcpy(dst + 8, &two[1], 8);
+                std::memcpy(dst + 16, &two[2], 8);
+                std::memcpy(dst + 24, &pad[0], 8);
+                std::memcpy(dst + 32, &pad[1], 8);
+                std::memcpy(dst + 40, &pad[2], 8);
+                wide = true;
+            } else {
+                std::memcpy(dst + 8, &one[1], 8);
+                std::memcpy(dst + 16, &one[2], 8);
+            }
+#endif
             c += w;
             ++i;
         }
@@ -1160,6 +1232,19 @@ void Screen::put(char32_t cp) {
         cell_ptr(cursor_.row, Col{c0 + 1})[0] = Cell{U' ', pen_, 0, 0, cur_link_};
         ring_.note_used(cursor_.row.get(), c0 + 2);
         ring_.mark_view_wide(cursor_.row.get());   // the only writer of a width-2 cell
+    }
+    {
+        // A spacer right after the glyph has no lead (the glyph, or its own
+        // spacer, is left of it): an orphan, blanked -- as put_text does at
+        // the end of a run, so a run and the same glyphs one by one agree.
+        const std::int32_t after = cursor_.col.get() + w;
+        if (after < size_.cols) {
+            Cell *row = ring_.view_row(cursor_.row.get());
+            if (row[after].width == 0) {
+                row[after] = blank_cell();
+                ring_.note_used(cursor_.row.get(), after + 1);
+            }
+        }
     }
 
     const int advance = w;

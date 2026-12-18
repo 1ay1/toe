@@ -48,7 +48,19 @@ std::string stream(std::mt19937 &rng, int tokens, int cols, int rows) {
     std::string s;
     for (int t = 0; t < tokens; ++t) {
         const int k = pick(rng);
-        if (k < 45) {   // a run of text
+        if (k < 45 && rng() % 3 == 0) {   // a long run of three-byte text (the SIMD decoder's), edges and all
+            static constexpr char32_t kWide[] = {U'漢', U'字', U'가', U'각', U'힣', U'\u1161', U'\u11A8', U'か', U'─',
+                                                 U'\u0800', U'\uD7FF', U'\uE000', U'\uFFFD', U'\u200D', U'\u0915'};
+            const int n = 16 + static_cast<int>(rng() % 60);
+            for (int i = 0; i < n; ++i) {
+                if (rng() % 40 == 0) {   // overlong / surrogate, shaped like the rest
+                    static const char *bad3[] = {"\xE0\x80\x80", "\xE0\x9F\xBF", "\xED\xA0\x80", "\xED\xBF\xBF", "\xE4\x80"};
+                    s += bad3[rng() % std::size(bad3)];
+                } else {
+                    utf8(s, kWide[rng() % std::size(kWide)]);
+                }
+            }
+        } else if (k < 45) {   // a run of text
             const int n = 1 + static_cast<int>(rng() % 40);
             for (int i = 0; i < n; ++i) utf8(s, kText[rng() % std::size(kText)]);
         } else if (k < 55) {
@@ -118,7 +130,7 @@ bool same(const term::Model &a, const term::Model &b, std::string &why) {
 
 int main() {
     int cases = 0;
-    for (std::uint32_t seed = 1; seed <= 600; ++seed) {
+    for (std::uint32_t seed = 1; seed <= 1500; ++seed) {
         std::mt19937 rng(seed);
         const int cols = 4 + static_cast<int>(rng() % 60), rows = 2 + static_cast<int>(rng() % 12);
         const std::string s = stream(rng, 60 + static_cast<int>(rng() % 200), cols, rows);

@@ -5,6 +5,7 @@
 // renders as a gap or stale glyph ("missing second column", "weird text").
 #include "toe/term/screen.hpp"
 #include "toe/term/width.hpp"
+#include "toe/term/grapheme.hpp"
 #include "toe/vt/parser.hpp"
 #include <cstdio>
 #include <string>
@@ -24,6 +25,17 @@ static const Cell &at(const Screen &s, int r, int c) { return s.row(Row{r})[stat
 // codepoint_width correctness for the characters that commonly break alignment.
 static void width_table_checks() {
     auto w = [](char32_t c) { return codepoint_width(c); };
+    {   // Screen::put_text takes these ranges as wide without the tables: they must agree
+        bool cjk = true, hangul = true;
+        for (char32_t c = 0x4E00; c <= 0x9FFF; ++c) cjk = cjk && w(c) == 2 && !grapheme::may_continue(c);
+        for (char32_t c = 0xAC00; c <= 0xD7A3; ++c) hangul = hangul && w(c) == 2;
+        ck(cjk, "CJK Unified Ideographs: all wide, none continues a cluster");
+        ck(hangul, "Hangul syllables: all wide");
+        // and a syllable never continues a syllable (GB6-8)
+        ck(!grapheme::continues(0xAC00, {}, 0xAC00) && !grapheme::continues(0xAC01, {}, 0xAC00) &&
+               !grapheme::continues(0xD7A3, {}, 0xAC01),
+           "syllable after syllable: a new cluster");
+    }
     // ASCII + Latin: width 1.
     ck(w('A') == 1 && w('~') == 1 && w(0x00E9) == 1, "ascii/latin width 1");
     // Combining marks + ZWJ + VS16: width 0.
