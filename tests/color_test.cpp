@@ -176,7 +176,9 @@ int main() {
         expect(s.take_color_scheme_report() == "\033[?997;1n", "2031: light -> dark notifies dark");
         expect(s.take_color_scheme_report().empty(), "2031: a notice is sent once");
         s.set_base_palette(scheme(), rgb(200, 200, 200), rgb(10, 10, 10));
-        expect(s.take_color_scheme_report().empty(), "2031: dark -> dark is no news");
+        expect(s.take_color_scheme_report() == "\033[?997;1n", "2031: another dark scheme is news too (contour spec)");
+        s.set_base_palette(scheme(), rgb(200, 200, 200), rgb(10, 10, 10));
+        expect(s.take_color_scheme_report().empty(), "2031: the same scheme again is no news");
         s.set_default_palette_colors(ink, paper);
         expect(s.take_color_scheme_report() == "\033[?997;2n", "2031: the legacy path notifies light");
         (void)term::feed_output(m, "\033]11;#000000\033\\");

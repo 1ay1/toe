@@ -272,8 +272,14 @@ public:
                           std::optional<Rgb> cursor = std::nullopt,
                           std::optional<Rgb> selection_bg = std::nullopt,
                           std::optional<Rgb> selection_fg = std::nullopt) {
+        const bool same = palette_.base_fg() == fg && palette_.base_bg() == bg && [&] {
+            for (std::uint8_t i = 0; i < 16; ++i)
+                if (palette_.base_index(i) != ansi[i]) return false;
+            return true;
+        }();
         palette_.set_base(ansi, fg, bg, cursor, selection_bg, selection_fg);
         color_edits_.clear(); // the app's edits no longer apply
+        if (!same) scheme_unheard_ = true;
         ++palette_epoch_;
         touch();
     }
@@ -282,7 +288,13 @@ public:
     // this one configure a whole scheme). Cursor/selection base is kept.
     // Records no ColorEdit: this is the starting state, not an app change.
     void set_default_palette_colors(Rgb fg, Rgb bg) {
+        const bool same = palette_.base_fg() == fg && palette_.base_bg() == bg && [&] {
+            for (std::uint8_t i = 0; i < 16; ++i)
+                if (palette_.base_index(i) != palette_.by_index(i)) return false;
+            return true;
+        }();
         palette_.set_base_fg_bg(fg, bg);
+        if (!same) scheme_unheard_ = true;
         // Those slots and fg/bg are now the base, not app edits.
         using T = ColorEdit::Target;
         std::erase_if(color_edits_, [](const ColorEdit &o) {
@@ -928,6 +940,7 @@ private:
     bool meta_sends_esc_{false};    // ?1036
     bool color_scheme_report_{false};  // ?2031: report light/dark changes
     bool known_dark_{true};            // the side the app last heard (2031 set, 996, a notice)
+    bool scheme_unheard_{false};       // the configured scheme changed since the last notice
     static double luma(Rgb c) noexcept { // WCAG relative luminance
         const auto lin = [](std::uint8_t v) {
             const double s = v / 255.0;
@@ -988,13 +1001,17 @@ public:
         return luma(palette_.base_bg()) <= luma(palette_.base_fg());
     }
     // Mode 2031 (colour-palette update notifications, contour/kitty/ghostty):
-    // once the configured scheme (set_base_palette) is on the other side of
-    // light/dark from what the app last heard, the DSR 997 it asked for
-    // (CSI ? 997 ; 1 n dark, 2 light); empty when none is owed. Taking it
-    // marks it heard. A palette set outside apply() has no reply sink, so the
-    // embedder writes this to the child itself.
+    // once the configured scheme (set_base_palette) changed since the app
+    // last heard, the DSR 997 it asked for (CSI ? 997 ; 1 n dark, 2 light);
+    // empty when none is owed. Any change counts, not only a light/dark flip
+    // (contour's spec: "also if the user explicitly changed color scheme"),
+    // since programs re-read the colours on it (OSC 10/11/4). The same scheme
+    // set again is no news. Taking it marks it heard. A palette set outside
+    // apply() has no reply sink, so the embedder writes this to the child.
     [[nodiscard]] std::string take_color_scheme_report() {
-        if (!color_scheme_report_ || dark_scheme() == known_dark_) return {};
+        if (!color_scheme_report_) { scheme_unheard_ = false; return {}; }
+        if (!scheme_unheard_ && dark_scheme() == known_dark_) return {};
+        scheme_unheard_ = false;
         known_dark_ = dark_scheme();
         return known_dark_ ? "\x1b[?997;1n" : "\x1b[?997;2n";
     }

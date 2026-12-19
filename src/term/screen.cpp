@@ -2299,6 +2299,7 @@ void Screen::set_private_mode(int mode, bool set) {
     case 2031: // light/dark change notifications: from the side it is on now
         color_scheme_report_ = set;
         known_dark_ = dark_scheme();
+        scheme_unheard_ = false;
         break;
     case 2048: in_band_resize_ = set; break;   // in-band resize reports
     case 2029: // passive mouse tracking (Contour's vt-extensions): the app gets
