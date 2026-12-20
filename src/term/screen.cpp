@@ -3158,7 +3158,7 @@ void Screen::csi(const vt::CsiDispatch &d) {
 // The less frequent CSI controls (reports, rectangles, modes, window ops).
 // Out of line so csi()'s hot cases (cursor motion, SGR, erase) don't pay for
 // their stack frame.
-[[gnu::noinline]] void Screen::csi_cold(const vt::CsiDispatch &d) {
+TOE_NOINLINE void Screen::csi_cold(const vt::CsiDispatch &d) {
     const auto p = d.params;
     switch (d.final) {
     case 'b': { // REP — repeat the last printed char Ps times

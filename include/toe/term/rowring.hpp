@@ -149,7 +149,7 @@ private:
     // THP), a fault per 2 MB; small ones come from the heap as before.
     static constexpr std::size_t kHuge = std::size_t{2} << 20;
     static Cell *allocate(std::size_t cells) {
-        const std::size_t bytes = ring_size::mul(cells, sizeof(Cell));
+        [[maybe_unused]] const std::size_t bytes = ring_size::mul(cells, sizeof(Cell));   // (checked: no overflow)
 #if TOE_HUGE_ARENA
         // (len + kHuge can't wrap: bytes fits, and is far from SIZE_MAX
         // when the map succeeds at all; checked all the same)
@@ -685,7 +685,7 @@ private:
     // per-line one. Cold: once every kFillChunk new scrollback lines, and
     // never again once the ring has been filled.
     static constexpr std::size_t kFillChunk = 512;
-    [[gnu::noinline, gnu::cold]] void fill_to(std::size_t slots) noexcept {
+    TOE_COLD void fill_to(std::size_t slots) noexcept {
         std::size_t to = std::max(slots, filled_slots_ + kFillChunk);
         if (to > cap_slots_) to = cap_slots_;
         arena_.ensure(to * static_cast<std::size_t>(cols_), fill_);
@@ -717,7 +717,7 @@ private:
     // The rows rotate_region moved go back to their ring positions: offset
     // r receives the row perm_[r] points at, cycle by cycle through one
     // scratch row. Cells, used_, wrapped_, wide_ and attr_ travel together.
-    [[gnu::noinline, gnu::cold]] void apply_perm() noexcept {
+    TOE_COLD void apply_perm() noexcept {
         perm_on_ = false;   // from here slot_of is plain ring order
         const std::size_t vb = view_base();
         const std::size_t R = perm_.size();

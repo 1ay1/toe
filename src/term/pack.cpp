@@ -249,7 +249,7 @@ struct PackAccess {
                         tmpl.link = 0;
                         break;
                     }
-                    auto [it, fresh] = links.try_emplace(std::string(uri), 0);
+                    auto [it, fresh] = links.try_emplace(std::string(uri), std::uint16_t{0});
                     if (fresh) {
                         if (s.links_.size() >= 0xFFFE) s.links_.clear();
                         s.links_.emplace_back(uri);

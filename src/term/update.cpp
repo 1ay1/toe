@@ -150,9 +150,9 @@ bool handle_color_osc(Model &m, std::string_view d, Cmds &out, bool bel) {
     };
 
     const auto dyn_target = [](int osc) -> std::pair<T, std::uint8_t> {
-        if (osc == 10) return {T::fg, 0};
-        if (osc == 11) return {T::bg, 0};
-        if (osc == 12) return {T::cursor, 0};
+        if (osc == 10) return {T::fg, std::uint8_t{0}};
+        if (osc == 11) return {T::bg, std::uint8_t{0}};
+        if (osc == 12) return {T::cursor, std::uint8_t{0}};
         return {T::dynamic, static_cast<std::uint8_t>(osc)};
     };
 

@@ -54,6 +54,18 @@
 #else
 #define TOE_CC_GNU 0
 #endif
+// Out-of-line (and, where the compiler has it, cold) functions. Spelled per
+// compiler: MSVC ignores [[gnu::...]] with a warning (C5030).
+#if TOE_CC_GNU
+#define TOE_NOINLINE [[gnu::noinline]]
+#define TOE_COLD [[gnu::noinline, gnu::cold]]
+#elif defined(_MSC_VER)
+#define TOE_NOINLINE __declspec(noinline)
+#define TOE_COLD __declspec(noinline)
+#else
+#define TOE_NOINLINE
+#define TOE_COLD
+#endif
 // SSSE3 code compiled per function and called behind cpu_has_ssse3(), so
 // the binary still runs on the x86-64 baseline (the UTF-8 run decoder,
 // vt/simd_scan.hpp). TOE_TARGET_SSSE3 marks such a function.
