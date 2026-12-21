@@ -68,6 +68,7 @@ std::string vt_snapshot(const Model &m) {
     paint_modes(out, s);
     if (!s.window_title().empty()) title(out, 2, s.window_title());
     if (!s.icon_title().empty() && s.icon_title() != s.window_title()) title(out, 1, s.icon_title());
+    if (!m.working_dir.empty()) title(out, 7, m.working_dir);   // where the shell is (OSC 7): a host titles tabs by it
     // last: DECAWM off would stop paint_cursor_state re-creating a pending wrap
     paint_cursor_state(out, s);
     if (!st.autowrap) out += "\x1b[?7l";

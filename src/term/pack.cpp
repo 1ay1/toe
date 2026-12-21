@@ -162,6 +162,7 @@ void tail_of(std::string &out, const Model &m) {
     paint_modes(out, s);
     paint_cursor_state(out, s);
     if (!m.title.empty()) out += "\x1b]2;" + m.title + "\x1b\\";
+    if (!m.working_dir.empty()) out += "\x1b]7;" + m.working_dir + "\x1b\\";   // where the shell is
 }
 
 void put_tail(std::string &out, std::string_view tail) {

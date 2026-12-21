@@ -19,6 +19,7 @@
 
 #include "toe/term/pack.hpp"
 #include "toe/term/paint.hpp"
+#include "toe/term/snapshot.hpp"
 #include "toe/term/update.hpp"
 
 using namespace toe;
@@ -93,8 +94,8 @@ bool same(const term::Model &a, const term::Model &b, const char *what) {
             return false;
         }
     }
-    if (modes(x) != modes(y) || a.title != b.title) {
-        std::printf("FAIL %s: modes, cursor or title differ\n", what);
+    if (modes(x) != modes(y) || a.title != b.title || a.working_dir != b.working_dir) {
+        std::printf("FAIL %s: modes, cursor, title or working dir differ\n", what);
         ++failures;
         return false;
     }
@@ -225,6 +226,20 @@ void test_damage() {
     (void)term::unpack(d, bad);  // (a damaged header: anything but a crash)
 }
 
+// Where the shell is (OSC 7, or ConEmu's OSC 9;9) survives both: a host titles
+// tabs and opens new ones by it, and the shell says it again only at its next prompt.
+void test_where() {
+    for (const char *in : {"\x1b]7;file://box/home/u/proj\x1b\\$ ", "\x1b]9;9;\"C:\\Users\\u\"\x07> "}) {
+        term::Model a = model(30, 5);
+        (void)term::feed_output(a, in);
+        term::Model b = model(30, 5);
+        check(term::unpack(b, term::pack(a)) && b.working_dir == a.working_dir, "a pack keeps the working dir");
+        term::Model c = model(30, 5);
+        (void)term::feed_output(c, term::vt_snapshot(a));
+        check(c.working_dir == a.working_dir, "a vt snapshot keeps the working dir");
+    }
+}
+
 void bench() {
     using clk = std::chrono::steady_clock;
     term::Model a = model(120, 40, 10000);
@@ -268,6 +283,7 @@ int main(int argc, char **argv) {
     test_random();
     test_pieces();
     test_damage();
+    test_where();
     std::printf("%d round trips, %d also checked through reflows\n", roundtrips, reflowed);
     bench();
     std::printf(failures ? "pack: %d failure(s)\n" : "pack: ok\n", failures);
