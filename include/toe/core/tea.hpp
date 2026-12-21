@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -101,9 +102,34 @@ struct Progress {
     friend bool operator==(const Progress &, const Progress &) = default;
 };
 
+// The program asks for the clipboard: an OSC 52 query, or an OSC 5522 read
+// (any MIME type). Only for a host that answers them itself
+// (term::Config::clipboard_host); it replies with the builders in
+// toe/term/clipboard.hpp, or refuses.
+struct ClipboardRead {
+    bool kitty = false;               // OSC 5522 (else OSC 52: text)
+    std::string targets;              // OSC 52: the targets asked ("c", "s0", "p" ...), sent back
+    std::vector<std::string> mimes;   // OSC 5522: the types wanted; just ".": which types there are
+    bool primary = false;             // the primary selection (loc=primary, OSC 52 "p")
+    std::string id;                   // OSC 5522: sent back unchanged (a multiplexer's)
+    std::string pw, name;             // OSC 5522: a password and the name it comes with (decoded)
+    bool bel = false;                 // OSC 52: the query ended in BEL, so does the reply
+};
+
+// The program puts data on the clipboard, every type at once (OSC 5522
+// write: decoded, checked, whole). The host replies osc5522_status DONE,
+// or an error.
+struct ClipboardWrite {
+    std::vector<std::pair<std::string, std::string>> items;     // mime -> bytes
+    std::vector<std::pair<std::string, std::string>> aliases;   // alias mime -> the item it names
+    bool primary = false;
+    std::string id, pw, name;
+};
+
 // The closed set of effects. Adding a new kind of side effect means adding a
 // variant here and a case in the Runtime — the compiler enforces completeness.
-using Cmd = std::variant<WriteChild, SetClipboard, SetTitle, ResizePty, RingBell, Quit, WindowOp, Notify, Progress>;
+using Cmd = std::variant<WriteChild, SetClipboard, SetTitle, ResizePty, RingBell, Quit, WindowOp, Notify, Progress,
+                         ClipboardRead, ClipboardWrite>;
 
 // A batch of effects returned from one update step (often empty).
 using Cmds = std::vector<Cmd>;

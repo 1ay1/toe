@@ -412,7 +412,13 @@ void handle_osc(Model &m, std::string_view d, Cmds &out, std::int64_t now_ms, bo
             if (targets.empty()) targets = "s0";
             const std::string_view b64 = d.substr(semi + 1);
             if (b64 == "?") {
-                if (m.cfg.answer_clipboard_queries) {
+                if (m.cfg.clipboard_host) {   // the host has the real clipboard: it answers, or refuses
+                    ClipboardRead r;
+                    r.targets = targets;
+                    r.primary = targets.find('p') != std::string::npos && targets.find('c') == std::string::npos;
+                    r.bel = bel;
+                    out.emplace_back(std::move(r));
+                } else if (m.cfg.answer_clipboard_queries) {
                     std::string value;
                     for (char t : targets)
                         if (auto it = m.selections.find(t); it != m.selections.end()) { value = encode_base64(it->second); break; }
@@ -426,6 +432,9 @@ void handle_osc(Model &m, std::string_view d, Cmds &out, std::int64_t now_ms, bo
                 out.emplace_back(SetClipboard{std::move(text)});
             }
         }
+    } else if (d.starts_with("5522;")) {
+        // OSC 5522: kitty's clipboard, any MIME type (toe/term/clipboard.hpp)
+        if (m.cfg.clipboard_host) clipboard_osc_5522(m, d.substr(5), out);
     } else if (handle_color_osc(m, d, out, bel)) {
         // OSC 4/5/10..19/104/105/110..119 (xterm colour control)
     } else if (d.starts_with("1337;File=") || d.starts_with("1337;MultipartFile=") || d.starts_with("1337;FilePart=") ||

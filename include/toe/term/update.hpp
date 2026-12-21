@@ -21,6 +21,7 @@
 #include <cstdint>
 
 #include "toe/core/tea.hpp"
+#include "toe/term/clipboard.hpp"
 #include "toe/core/types.hpp"
 #include "toe/term/command_log.hpp"
 #include "toe/term/palette.hpp"
@@ -63,6 +64,11 @@ struct Config {
     // program itself set. A host that owns a real clipboard and wants to
     // expose it (or refuse) turns this off and answers the query itself.
     bool answer_clipboard_queries = true;
+    // The host owns a real clipboard and answers for it (toe/term/clipboard.hpp):
+    // an OSC 52 query, an OSC 5522 read or write come out as ClipboardRead /
+    // ClipboardWrite effects for it to grant or refuse, and mode 5522 (paste
+    // events) is recognised. Overrides answer_clipboard_queries.
+    bool clipboard_host = false;
     // OSC 22 pointer shapes the host can show (by name: CSS, or xterm's X11
     // aliases). Unset: every name is taken (and queries answer 1).
     bool (*pointer_known)(std::string_view) = nullptr;
@@ -88,6 +94,8 @@ struct Model {
     std::string working_dir{};
     // OSC 52 selections the program set, base64, by target (s p q c 0-7).
     std::map<char, std::string> selections{};
+    // OSC 5522: a write still arriving (Config::clipboard_host).
+    ClipboardWriting clip_write{};
     // OSC 9 ; 4: the program's progress, as last reported (also sent as a
     // Progress effect whenever it changes).
     Progress progress{};
@@ -114,6 +122,7 @@ struct Model {
         if (cfg.scrollback_lines >= 0)
             screen.set_max_history(static_cast<std::size_t>(cfg.scrollback_lines));
         screen.set_pull_history_on_resize(cfg.pull_history_on_resize);
+        screen.set_clipboard_capable(cfg.clipboard_host);
         if (!cfg.word_separators.empty())
             screen.set_word_separators_extra(decode_utf8(cfg.word_separators));
         // Seed the live palette so a colour query before any OSC reports the

@@ -2287,6 +2287,10 @@ void Screen::set_private_mode(int mode, bool set) {
         if (set) save_cursor(); else restore_cursor();
         break;
     case 2004: bracketed_paste_ = set; break;
+    case 5522: // paste events: only where the host answers OSC 5522
+        if (!clipboard_capable_) return;
+        paste_events_ = set;
+        break;
     case 2026: // synchronized output: batch a frame, present atomically.
         if (set) {
             if (!sync_output_) sync_frozen_gen_ = generation_; // freeze at the
@@ -2400,6 +2404,7 @@ void Screen::report_mode(int mode, bool priv) {
         case 1045: pv = b(reverse_wrap_ext_); break;
         case 1046: pv = b(!titeinhibit_); break;
         case 2004: pv = b(bracketed_paste_); break;
+        case 5522: pv = clipboard_capable_ ? b(paste_events_) : kUnknown; break;   // (kitty's clipboard spec)
         case 2026: pv = b(sync_output_); break;
         case 2027: pv = b(grapheme_clusters_); break;      // grapheme clustering
         case 2031: pv = b(color_scheme_report_); break;
@@ -2466,6 +2471,7 @@ void Screen::xtsave(int mode) {
     case 1005: case 1006: case 1015: case 1016: v = mouse_encoding_ == mode; break;
     case 1045: v = reverse_wrap_ext_; break;
     case 2004: v = bracketed_paste_; break;
+    case 5522: v = paste_events_; break;
     default: return;
     }
     for (auto &[m, val] : saved_modes_)
@@ -3725,6 +3731,7 @@ void Screen::esc(const vt::EscDispatch &d) {
             insert_mode_ = newline_mode_ = kam_ = srm_ = false;
             app_cursor_keys_ = app_keypad_ = false;
             bracketed_paste_ = false;
+            paste_events_ = false;
             mouse_mode_ = MouseMode::off;
             mouse_encoding_ = 0;
             mouse_sgr_ = false;

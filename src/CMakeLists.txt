@@ -16,6 +16,7 @@ add_library(toe
   term/screen.cpp
   term/xcolor.cpp
   term/update.cpp
+  term/clipboard.cpp
   term/palette.cpp
   term/sbquery.cpp
   term/redact.cpp
