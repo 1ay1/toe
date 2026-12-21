@@ -212,6 +212,132 @@ int main() {
         ok(!apc && text == in, "inband: foreign and cancelled APC strings pass through byte for byte");
     }
 
+    // ── hostile input (a host's codec faces any local process) ───────────────────
+    {
+        // a list whose count promises far more than the frame holds is damage
+        // (no allocation); one of a million EMPTY strings is honest, and must
+        // not reserve a million full-size objects up front
+        std::string body;
+        wire::put(body, std::uint16_t{1});
+        wire::put(body, std::string{"x"});
+        wire::put(body, std::string{});
+        wire::put(body, std::uint32_t{0xffffffffu});   // caps: 4 billion entries
+        std::string f;
+        wire::header(f, Type::hello, 0, body.size());
+        f += body;
+        Decoder<Up> d;
+        d.feed(f);
+        const auto m = d.next();
+        ok(m && std::get<Hello>(*m).caps.empty() && !d.bad(), "fuzz: a list count past the frame reads as damage, not an allocation");
+
+        body.clear();
+        wire::put(body, std::uint16_t{1});
+        wire::put(body, std::string{});
+        wire::put(body, std::string{});
+        constexpr std::uint32_t kMany = 1u << 20;
+        wire::put(body, kMany);
+        body.append(std::size_t{kMany} * 4, '\0');   // a million empty strings
+        f.clear();
+        wire::header(f, Type::hello, 0, body.size());
+        f += body;
+        Decoder<Up> e;
+        e.feed(f);
+        const auto h = e.next();
+        ok(h && std::get<Hello>(*h).caps.size() == kMany, "fuzz: a million empty caps decode (and reserve only as they arrive)");
+    }
+    {
+        // Random and mutated streams into both directions' decoders, in random
+        // chunks: never a crash, never a frame past kMaxFrame, `bad` sticky --
+        // and a frame with a sound length but a body of garbage costs only
+        // itself: the next intact frame still decodes.
+        std::uint64_t x = 0x9e3779b97f4a7c15ull;
+        const auto rnd = [&] {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            return x;
+        };
+        const std::string sample[] = {
+            encode(Hello{.who = "hand", .caps = {"handoff", "snap=vt"}}),
+            encode(Open{.req = 1, .cols = 80, .rows = 24, .argv = {"sh"}, .env = {{"A", "b"}}}),
+            encode(Attach{.tab = TabId{3}, .cols = 80, .rows = 24, .have = 77, .formats = {"vt"}}),
+            encode(In{.tab = TabId{3}, .data = {"ls\r"}}),
+            encode(Tabs{.list = {TabInfo{.id = 3, .title = "t", .cwd = "/", .program = "sh", .cols = 80, .rows = 24}}}),
+            encode(Handoff{.tab = TabId{3}, .kind = "posix", .handles = {0, 1}}),
+            encode(Snapshot{.tab = TabId{3}, .format = "vt", .cols = 80, .rows = 24, .data = {"\x1b[H"}}),
+        };
+        bool sound = true, resync = true;
+        std::size_t messages = 0;
+        for (int round = 0; round < 4000 && sound; ++round) {
+            std::string stream;
+            const int frames = 1 + static_cast<int>(rnd() % 6);
+            for (int k = 0; k < frames; ++k) {
+                std::string fr = sample[rnd() % std::size(sample)];
+                switch (rnd() % 5) {
+                    case 0: break;   // intact
+                    case 1:          // flip bytes in the body, the length kept
+                        if (fr.size() > kHeader)
+                            for (int j = 0; j < 4; ++j) fr[kHeader + rnd() % (fr.size() - kHeader)] ^= static_cast<char>(rnd());
+                        break;
+                    case 2: fr[4] = static_cast<char>(rnd()); break;                // any type, known or not
+                    case 3: fr.resize(kHeader + rnd() % (fr.size() - kHeader + 1)); // a short body ...
+                        fr[0] = static_cast<char>(fr.size() - 4); fr[1] = fr[2] = fr[3] = 0;   // ... honestly framed
+                        break;
+                    case 4:                                                         // raw noise
+                        fr.clear();
+                        for (int j = 0, n = static_cast<int>(rnd() % 64); j < n; ++j) fr.push_back(static_cast<char>(rnd()));
+                        break;
+                }
+                stream += fr;
+            }
+            Decoder<Up> u;
+            Decoder<Down> d;
+            for (std::size_t at = 0; at < stream.size();) {
+                const std::size_t n = 1 + rnd() % 97;
+                u.feed(std::string_view{stream}.substr(at, n));
+                d.feed(std::string_view{stream}.substr(at, n));
+                at += n;
+                while (u.next()) ++messages;
+                while (d.next()) ++messages;
+                sound = sound && u.pending().size() <= stream.size() && d.pending().size() <= stream.size();
+            }
+            if (u.bad() && u.next()) sound = false;   // bad is sticky
+        }
+        // resync: [garbage body, sound length] [intact frame] -> the intact one
+        for (int round = 0; round < 500; ++round) {
+            std::string junk(1 + rnd() % 200, '\0');
+            for (char& c : junk) c = static_cast<char>(rnd());
+            std::string fr;
+            wire::header(fr, static_cast<Type>(1 + rnd() % 0x7f), rnd(), junk.size());
+            fr += junk;
+            const std::string good = encode(In{.tab = TabId{9}, .data = {"after the junk"}});
+            Decoder<Up> u;
+            u.feed(fr + good);
+            std::optional<Up> last;
+            while (auto m = u.next()) last = std::move(m);
+            const auto* in = last ? std::get_if<In>(&*last) : nullptr;
+            resync = resync && !u.bad() && in != nullptr && in->data.data == "after the junk";
+        }
+        ok(sound && messages > 0, "fuzz: 4000 random/mutated streams, both directions, any chunking: no crash, bad is sticky");
+        ok(resync, "fuzz: a frame of junk with a sound length costs only itself; the next frame decodes");
+    }
+    {
+        // pending(): a frame cut anywhere, handed to a new decoder, decodes there
+        const std::string w = encode(Checkpoint{.tab = TabId{5}, .at = 9, .format = "vt", .data = {std::string(5000, 'z')}});
+        bool all = true;
+        for (std::size_t cut = 0; cut <= w.size(); cut += 37) {
+            Decoder<Up> a;
+            a.feed(std::string_view{w}.substr(0, cut));
+            if (a.next()) { all = false; break; }
+            Decoder<Up> b;
+            b.feed(a.pending());
+            b.feed(std::string_view{w}.substr(cut));
+            const auto m = b.next();
+            all = all && m && std::get<Checkpoint>(*m).data.data.size() == 5000;
+        }
+        ok(all, "decoder: pending() carries a half-arrived frame to another decoder (a host's in-place upgrade)");
+    }
+
     std::printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
 }

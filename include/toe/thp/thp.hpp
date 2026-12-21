@@ -37,6 +37,7 @@
 #ifndef TOE_THP_THP_HPP
 #define TOE_THP_THP_HPP
 
+#include <algorithm>
 #include <array>
 #include <concepts>
 #include <cstdint>
@@ -449,9 +450,11 @@ class Reader {
         get(n);
         v.clear();
         // every element costs at least a byte: a count past what is left is
-        // damage, not an allocation to make
+        // damage, not an allocation to make -- and the reservation is capped
+        // too, or a frame of N one-byte elements would reserve N full-size
+        // objects (a 64 MiB frame of empty strings: 2 GiB)
         if (!ok_ || n > left()) { if (n > left()) fail(); return; }
-        v.reserve(n);
+        v.reserve(std::min<std::size_t>(n, 1024));
         for (std::uint32_t i = 0; i < n && ok_; ++i) {
             T x{};
             get(x);
@@ -561,6 +564,10 @@ class Decoder {
     }
     /// The stream is not THP (a length out of range): close the link.
     [[nodiscard]] bool bad() const noexcept { return bad_; }
+    /// Bytes fed but not yet framed (a frame still arriving). A host that
+    /// hands its links to another process -- an in-place upgrade -- passes
+    /// these along and feed()s them to the new decoder: no byte is lost.
+    [[nodiscard]] std::string_view pending() const noexcept { return std::string_view{buf_}.substr(head_); }
 
   private:
     std::optional<Frame> frame();

@@ -19,6 +19,7 @@
 
 #include "toe/input/mouse.hpp"
 #include "toe/term/paint.hpp"
+#include "toe/term/snapshot.hpp"
 #include "toe/term/update.hpp"
 #include "toe/vt/sequence.hpp"
 
@@ -228,6 +229,92 @@ void test_interruptions() {
     interrupted("\x1b[?25lhidden", "!", "a hidden cursor stays hidden");
 }
 
+// ── THP's `vt` snapshot (toe/term/snapshot.hpp) ─────────────────────────────
+// Feed A, snapshot A, feed the snapshot into a fresh B of the same size:
+// screen, modes, cursor, title, and every history row (text, pen, soft wrap)
+// must agree -- and so must what the program's NEXT bytes do to each.
+
+bool same_history(const term::Model &a, const term::Model &b, const char *what) {
+    const term::Screen &s = a.screen, &t = b.screen;
+    const std::int64_t na = s.viewport_to_abs(0) + s.scroll_offset(), nb = t.viewport_to_abs(0) + t.scroll_offset();
+    if (na != nb) {
+        std::printf("FAIL %s: %lld history rows vs %lld\n", what, static_cast<long long>(na), static_cast<long long>(nb));
+        ++failures;
+        return false;
+    }
+    for (std::int64_t r = 0; r < na; ++r) {
+        const auto x = s.abs_row_cells(r), y = t.abs_row_cells(r);
+        bool ok = s.wrapped_abs(r) == t.wrapped_abs(r);
+        for (std::size_t c = 0; ok && c < x.size() && c < y.size(); ++c) ok = term::draws_same(s, x[c], t, y[c]);
+        if (!ok) {
+            std::printf("FAIL %s: history row %lld differs\n", what, static_cast<long long>(r));
+            ++failures;
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Snapshot `in` at cols x rows; the copy must match, now and after `next`.
+void snapshot_case(std::string_view in, std::string_view next, const char *what, int cols = 30, int rows = 6) {
+    term::Model a = model(cols, rows);
+    (void)term::feed_output(a, in);
+    const std::string snap = term::vt_snapshot(a);
+    term::Model b = model(cols, rows);
+    (void)term::feed_output(b, snap);
+    const int before = failures;
+    if (same_screen(a, b, what) && same_history(a, b, what)) {
+        if (a.screen.window_title() != b.screen.window_title() || a.screen.on_alt_screen() != b.screen.on_alt_screen()) {
+            std::printf("FAIL %s: title / screen differ ('%s' vs '%s')\n", what, a.screen.window_title().c_str(),
+                        b.screen.window_title().c_str());
+            ++failures;
+        }
+        // the program carries on: both must take its next bytes the same way
+        (void)term::feed_output(a, next);
+        (void)term::feed_output(b, next);
+        std::string after = std::string{what} + ", then the program's next bytes";
+        if (same_screen(a, b, after.c_str())) (void)same_history(a, b, after.c_str());
+    }
+    if (failures != before) std::printf("  input: %s\n  snapshot: %s\n", show(in).c_str(), show(snap).c_str());
+}
+
+void test_snapshot() {
+    std::string hist;
+    for (int i = 0; i < 40; ++i)
+        hist += "\x1b[3" + std::to_string(i % 8) + "mline " + std::to_string(i) + (i % 7 == 0 ? std::string(45, '~') : "") + "\x1b[0m\r\n";
+    snapshot_case("just a prompt $ ", "ls\r\n", "a fresh shell");
+    snapshot_case(hist + "$ ", "more\r\nand more\r\n", "history with colours and soft wraps");
+    snapshot_case(hist + "\x1b]2;my title\x07\x1b]1;icon\x07$ ", "x", "the window and icon titles");
+    snapshot_case("\x1b[2;5r\x1b[3;1Hregion", "\n\n\n\n\nscrolled in the region", "a scroll region");
+    snapshot_case("\x1b[?6h\x1b[2;4r\x1b[2;3Hin", " origin\n\nmore", "origin mode within the region");
+    snapshot_case("\x1b[?7l" + std::string(40, 'n'), "END", "autowrap off");
+    snapshot_case(std::string(30, 'w'), "rap", "a pending wrap at the last column");
+    snapshot_case("\x1b[?5h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[5 q", "", "reverse video, paste, mouse, cursor shape");
+    snapshot_case("\x1b[1;4;38;2;10;20;30mpen open", " still the pen", "the pen carries on");
+    snapshot_case("\x1b]8;;https://example.com\x1b\\lin", "k\x1b]8;;\x1b\\ after", "an open hyperlink carries on");
+    // the alternate screen, with the primary (and its history) under it
+    snapshot_case(hist + "$ vim\r\n\x1b[?1049h\x1b[H\x1b[2Jvim's own screen\x1b[4;2Hcursor", "\x1b[?1049lback at the prompt",
+                  "vim on the alternate screen, the shell under it");
+    snapshot_case("$ less\x1b[?1049h\x1b[?1h\x1b=\x1b[Hpage 1", "\x1b[?1049l\x1b[?1l\x1b>$ ", "less, keys in application mode");
+    // random streams, as test_random
+    static constexpr std::string_view pieces[] = {
+        "a",        "word ",        "界",              "e\xcc\x81",  "\r\n",       "\r\n",          "\x1b[1m",
+        "\x1b[0m",  "\x1b[31m",     "\x1b[48;2;9;8;7m", "\x1b[4:3m",  "\x1b[H",     "\x1b[3;7H",     "\x1b[K",
+        "\x1b[A",   "\x1b[5C",      "\t",              "👍",         "\x1b[L",     "\x1b[2M",       "\x1b[?25l",
+        "\x1b[?25h", "\x1b]2;t\x07", "\x1b[2;5r",       "\x1b[r",     "\x1b[?1049h", "\x1b[?1049l",
+    };
+    for (unsigned seed = 1; seed <= 150; ++seed) {
+        std::mt19937 rng{seed};
+        std::string in;
+        for (int i = 0; i < 400; ++i) in += pieces[rng() % std::size(pieces)];
+        char what[48];
+        std::snprintf(what, sizeof what, "vt snapshot, random stream %u", seed);
+        const int before = failures;
+        snapshot_case(in, "tail\r\nend", what, 23, 7);
+        if (failures != before) return;
+    }
+}
+
 // ── relay helpers ─────────────────────────────────────────────────────────────────────────
 
 void test_sequence() {
@@ -306,12 +393,13 @@ int main() {
     test_pane();
     test_random();
     test_interruptions();
+    test_snapshot();
     test_sequence();
     test_mouse();
     if (failures) {
         std::printf("%d failure(s)\n", failures);
         return 1;
     }
-    std::printf("paint: every screen painted reads back the same; sequence + mouse encoding ok\n");
+    std::printf("paint: every screen painted reads back the same; vt snapshots exact; sequence + mouse encoding ok\n");
     return 0;
 }

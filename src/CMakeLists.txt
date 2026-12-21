@@ -29,6 +29,7 @@ add_library(toe
   term/pictures.cpp
   term/paint.cpp
   term/pack.cpp
+  term/snapshot.cpp
   thp/thp.cpp
   thp/inband.cpp
   input/keymap.cpp

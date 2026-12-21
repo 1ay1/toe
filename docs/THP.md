@@ -396,6 +396,48 @@ tabs to the hand window.
 A minimal level 1+2+3 host has no emulator: it is ptys, a ring buffer per
 tab, and this framing.
 
+`hand keep` (the reference host) meets levels 1–4. toe gives any host the
+hard parts: the codec (`toe/thp/thp.hpp`, fuzzed in `tests/thp_test.cpp`),
+and `vt` snapshots from a model (`toe/term/snapshot.hpp`, checked exact in
+`tests/paint_test.cpp`).
+
+### 12.1 A robust host
+
+A host holds programs that someone cares about. These rules are informative,
+but a host that breaks one can lose every tab it holds:
+
+- **Isolate links.** A link that sends a bad frame, sends anything before
+  `hello`, or stays silent past a deadline is closed. Closing it detaches its
+  tabs (§5.1) and touches no other link. A failure while serving one link
+  closes only that link.
+- **Trust no size.** Clamp `cols`/`rows` to what a screen can be before
+  allocating for them. Bound queued output per link, and drop a link that
+  stops reading. Bound lists, layouts, links and tabs.
+- **Never block on a program.** Queue input for a program that is not
+  reading, and write it as the tty takes it. Read output only into space the
+  host has, and leave the rest in the kernel: that is the throttle a terminal
+  always was. Never drop uncovered output (§6).
+- **Skip ahead, don't stall** (§7). A terminal far behind gets a fresh
+  snapshot. A snapshot may arrive in the middle of a `Shown` stream: the
+  terminal replaces its screen with it and continues from its `at`.
+- **End cleanly.** `end` hangs up the program, then kills it after a grace
+  period. Every program the host started is reaped.
+- **Never trust shared memory for a bound** (§2.3 rings). Keep each ring's
+  capacity in the process.
+
+### 12.2 Upgrading a host in place
+
+A host may replace its own binary without dropping a link. THP makes this
+possible because a link's whole state is its socket, its offsets and the
+bytes in flight. A decoder hands its unconsumed bytes over (`pending()`), and
+an encoder's unsent queue is plain bytes. On POSIX, `hand keep` writes that
+state, keeps every descriptor across `exec`, and becomes the new binary in
+the same process. Terminals see no gap and no new `hello`. A host that does
+this SHOULD first have the new binary read the state in a separate process,
+and stay as it is if that fails. It MAY say so in `hello` with vendor caps.
+`hand keep` sends `x-hand-pid`, `x-hand-gen` (the generation, +1 per
+upgrade), `x-hand-since` and `x-hand-refused`.
+
 ## 13. Channels: forwards, proxies, agents
 
 A remote tab should behave exactly like a local one, including the
