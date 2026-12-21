@@ -1,0 +1,588 @@
+// SPDX-License-Identifier: MIT
+//
+// toe::thp -- the Tab Hosting Protocol (docs/THP.md), as types.
+//
+// THP lets the program that KEEPS terminal programs alive (a host: a
+// multiplexer, a server you ssh into) hand them to the terminal that SHOWS
+// them, as the terminal's own tabs. It lives in toe because it is pure and
+// shared: a host built on toe and a terminal built on toe speak it from the
+// same header. Transports (sockets, pipes, ssh) are the host program's.
+//
+// Every message is a plain struct that names its fields ONCE:
+//
+//     struct Size {
+//         static constexpr Type type = Type::size;
+//         TabId tab{};                                   // -> the frame header
+//         std::uint16_t cols = 0, rows = 0, px_w = 0, px_h = 0;
+//         auto fields(this auto& s) { return std::tie(s.cols, s.rows, s.px_w, s.px_h); }
+//     };
+//
+// and the codec is derived from that list: no per-message byte shuffling to
+// get wrong, and the spec's rules hold by construction --
+//
+//   * a direction is a CLOSED set: `Up` (terminal -> host) and `Down`
+//     (host -> terminal) are variants, so a host cannot even spell sending
+//     `attach`, and a visitor that forgets a message does not compile;
+//   * a tab-bound message carries `TabId tab` (a strong type, never a bare
+//     u64), which rides in the header; anything else has tab 0;
+//   * `Bytes` (the rest of the body) may only be the LAST field -- checked
+//     at compile time;
+//   * decoding is total: an unknown type is skipped (nullopt), a short body
+//     reads its missing tail as defaults (§3 rules 1-3), trailing bytes are
+//     ignored. Versions are additive, never a cliff.
+//
+// Pure: bytes in, values out. The in-band carrier (APC strings inside a
+// tty) is inband.hpp.
+
+#ifndef TOE_THP_THP_HPP
+#define TOE_THP_THP_HPP
+
+#include <array>
+#include <concepts>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace toe::thp {
+
+inline constexpr std::uint16_t kVersion = 1;
+inline constexpr std::size_t kHeader = 4 + 1 + 8;           ///< len:u32 type:u8 tab:u64
+inline constexpr std::uint32_t kMaxFrame = 64u << 20;       ///< what this side accepts (caps `max=`)
+inline constexpr std::uint64_t kNothing = ~std::uint64_t{0}; ///< attach.have: "I hold nothing"
+
+/// A tab's id: per host (per link, through a relay). Never a bare integer.
+enum class TabId : std::uint64_t { none = 0 };
+/// A channel (§13): the terminal picks even ids, the host odd ones.
+enum class ChanId : std::uint32_t {};
+/// A listener, named by the terminal that asked for it (0: "the terminal's own").
+enum class ListenId : std::uint32_t {};
+
+enum class Type : std::uint8_t {
+    hello = 0x01, tabs = 0x02, open = 0x03, opened = 0x04, attach = 0x05, snapshot = 0x06,
+    out = 0x07, in = 0x08, size = 0x09, sized = 0x0a, ack = 0x0b, checkpoint = 0x0c,
+    detach = 0x0d, end = 0x0e, ended = 0x0f, meta = 0x10, layout = 0x11, claim = 0x12, handoff = 0x13,
+    listen = 0x20, listening = 0x21, connect = 0x22, connected = 0x23, data = 0x24, credit = 0x25,
+    shut = 0x26, ports = 0x27,
+    error = 0x7e, bye = 0x7f,
+};
+
+/// The rest of a body, unprefixed. Only ever a message's last field.
+struct Bytes {
+    std::string data;
+    friend bool operator==(const Bytes&, const Bytes&) = default;
+};
+
+using Env = std::vector<std::pair<std::string, std::string>>;
+
+// ── the records ─────────────────────────────────────────────────────────────
+
+/// One row of `tabs`.
+struct TabInfo {
+    enum class State : std::uint8_t { free = 0, shown = 1, ended = 2 };
+    std::uint64_t id = 0;
+    std::string title, cwd, program;
+    std::uint16_t cols = 0, rows = 0;
+    State state = State::free;
+    std::uint64_t at = 0;   ///< output produced so far
+    auto fields(this auto& s) { return std::tie(s.id, s.title, s.cwd, s.program, s.cols, s.rows, s.state, s.at); }
+    friend bool operator==(const TabInfo&, const TabInfo&) = default;
+};
+
+// ── the messages (§5) ───────────────────────────────────────────────────────
+
+struct Hello {
+    static constexpr Type type = Type::hello;
+    std::uint16_t version = kVersion;
+    std::string who, place;
+    std::vector<std::string> caps;
+    auto fields(this auto& s) { return std::tie(s.version, s.who, s.place, s.caps); }
+    /// caps "name=value" -> "value"; "name" -> ""; absent -> nullopt.
+    [[nodiscard]] std::optional<std::string_view> cap(std::string_view name) const;
+    friend bool operator==(const Hello&, const Hello&) = default;
+};
+struct Tabs {
+    static constexpr Type type = Type::tabs;
+    std::vector<TabInfo> list;
+    auto fields(this auto& s) { return std::tie(s.list); }
+    friend bool operator==(const Tabs&, const Tabs&) = default;
+};
+struct Open {
+    static constexpr Type type = Type::open;
+    static constexpr std::uint8_t kEphemeral = 1;   ///< end it when the link that opened it closes, unless claimed
+    std::uint32_t req = 0;
+    std::uint16_t cols = 80, rows = 24;
+    std::string cwd;
+    std::vector<std::string> argv;   ///< empty: the host's default shell
+    Env env;                         ///< on top of the host's own
+    std::uint8_t flags = 0;
+    auto fields(this auto& s) { return std::tie(s.req, s.cols, s.rows, s.cwd, s.argv, s.env, s.flags); }
+    friend bool operator==(const Open&, const Open&) = default;
+};
+struct Opened {
+    static constexpr Type type = Type::opened;
+    TabId tab{};   ///< none: it failed, `error` says why
+    std::uint32_t req = 0;
+    std::string error;
+    auto fields(this auto& s) { return std::tie(s.req, s.error); }
+    friend bool operator==(const Opened&, const Opened&) = default;
+};
+struct Attach {
+    static constexpr Type type = Type::attach;
+    static constexpr std::uint8_t kHandoff = 1;   ///< same machine: hand me the pty itself (§2.3)
+    TabId tab{};
+    std::uint16_t cols = 0, rows = 0;
+    std::uint64_t have = kNothing;        ///< the offset I already hold
+    std::vector<std::string> formats;     ///< snapshot formats I read, best first
+    std::uint8_t flags = 0;
+    auto fields(this auto& s) { return std::tie(s.cols, s.rows, s.have, s.formats, s.flags); }
+    friend bool operator==(const Attach&, const Attach&) = default;
+};
+struct Snapshot {
+    static constexpr Type type = Type::snapshot;
+    TabId tab{};
+    std::uint64_t at = 0;
+    std::string format;
+    std::uint16_t cols = 0, rows = 0;
+    Bytes data;
+    auto fields(this auto& s) { return std::tie(s.at, s.format, s.cols, s.rows, s.data); }
+    friend bool operator==(const Snapshot&, const Snapshot&) = default;
+};
+struct Out {
+    static constexpr Type type = Type::out;
+    TabId tab{};
+    Bytes data;
+    auto fields(this auto& s) { return std::tie(s.data); }
+    friend bool operator==(const Out&, const Out&) = default;
+};
+struct In {
+    static constexpr Type type = Type::in;
+    TabId tab{};
+    Bytes data;
+    auto fields(this auto& s) { return std::tie(s.data); }
+    friend bool operator==(const In&, const In&) = default;
+};
+struct Size {
+    static constexpr Type type = Type::size;
+    TabId tab{};
+    std::uint16_t cols = 0, rows = 0, px_w = 0, px_h = 0;
+    auto fields(this auto& s) { return std::tie(s.cols, s.rows, s.px_w, s.px_h); }
+    friend bool operator==(const Size&, const Size&) = default;
+};
+struct Sized {
+    static constexpr Type type = Type::sized;
+    TabId tab{};
+    std::uint16_t cols = 0, rows = 0;
+    std::uint8_t yours = 0;
+    auto fields(this auto& s) { return std::tie(s.cols, s.rows, s.yours); }
+    friend bool operator==(const Sized&, const Sized&) = default;
+};
+struct Ack {
+    static constexpr Type type = Type::ack;
+    TabId tab{};
+    std::uint64_t upto = 0;
+    auto fields(this auto& s) { return std::tie(s.upto); }
+    friend bool operator==(const Ack&, const Ack&) = default;
+};
+struct Checkpoint {
+    static constexpr Type type = Type::checkpoint;
+    TabId tab{};
+    std::uint64_t at = 0;
+    std::string format;
+    Bytes data;
+    auto fields(this auto& s) { return std::tie(s.at, s.format, s.data); }
+    friend bool operator==(const Checkpoint&, const Checkpoint&) = default;
+};
+struct Detach {
+    static constexpr Type type = Type::detach;
+    TabId tab{};
+    auto fields(this auto&) { return std::tie(); }
+    friend bool operator==(const Detach&, const Detach&) = default;
+};
+struct End {
+    static constexpr Type type = Type::end;
+    enum class How : std::uint8_t { hangup = 0, kill = 1 };
+    TabId tab{};
+    How how = How::hangup;
+    auto fields(this auto& s) { return std::tie(s.how); }
+    friend bool operator==(const End&, const End&) = default;
+};
+struct Ended {
+    static constexpr Type type = Type::ended;
+    TabId tab{};
+    std::int32_t code = 0;
+    auto fields(this auto& s) { return std::tie(s.code); }
+    friend bool operator==(const Ended&, const Ended&) = default;
+};
+struct Meta {
+    static constexpr Type type = Type::meta;
+    TabId tab{};
+    std::string title, cwd, program;
+    auto fields(this auto& s) { return std::tie(s.title, s.cwd, s.program); }
+    friend bool operator==(const Meta&, const Meta&) = default;
+};
+struct Layout {
+    static constexpr Type type = Type::layout;
+    std::string who;
+    Bytes data;
+    auto fields(this auto& s) { return std::tie(s.who, s.data); }
+    friend bool operator==(const Layout&, const Layout&) = default;
+};
+struct Claim {
+    static constexpr Type type = Type::claim;
+    TabId tab{};
+    auto fields(this auto&) { return std::tie(); }
+    friend bool operator==(const Claim&, const Claim&) = default;
+};
+/// §2.3: the tab's pty and output ring, handed to a terminal on the same
+/// machine. From here the terminal reads and writes the pty itself, and
+/// appends what it reads to the ring; the host reads again after `detach`
+/// (or the link's end). `handles` name OS objects the transport carries
+/// (§2.3 lists them per `kind`); `from`..`at` is ring output the terminal
+/// still has to show before what it reads itself.
+struct Handoff {
+    static constexpr Type type = Type::handoff;
+    TabId tab{};
+    std::string kind;                     ///< "posix" | "conpty"
+    std::uint64_t from = 0, at = 0;       ///< show ring [from, at), then read the pty
+    std::uint64_t ring = 0;               ///< the ring's capacity in bytes
+    std::uint32_t pid = 0;                ///< the program's process
+    std::vector<std::uint64_t> handles;
+    auto fields(this auto& s) { return std::tie(s.kind, s.from, s.at, s.ring, s.pid, s.handles); }
+    friend bool operator==(const Handoff&, const Handoff&) = default;
+};
+// ── channels (§13): forwards, proxies, the agent ────────────────────────────────────────
+
+struct Listen {
+    static constexpr Type type = Type::listen;
+    ListenId lid{};
+    std::string bind;   ///< "tcp:127.0.0.1:9000" | "unix:/path" | "agent"
+    auto fields(this auto& s) { return std::tie(s.lid, s.bind); }
+    friend bool operator==(const Listen&, const Listen&) = default;
+};
+struct Listening {
+    static constexpr Type type = Type::listening;
+    ListenId lid{};
+    std::string where, error;
+    auto fields(this auto& s) { return std::tie(s.lid, s.where, s.error); }
+    friend bool operator==(const Listening&, const Listening&) = default;
+};
+struct Connect {
+    static constexpr Type type = Type::connect;
+    ChanId chan{};
+    ListenId lid{};       ///< H->T: the listener it arrived on; T->H: 0
+    std::string target;   ///< T->H: what to reach on the host; H->T: ""
+    auto fields(this auto& s) { return std::tie(s.chan, s.lid, s.target); }
+    friend bool operator==(const Connect&, const Connect&) = default;
+};
+struct Connected {
+    static constexpr Type type = Type::connected;
+    ChanId chan{};
+    std::string error;   ///< "": open
+    auto fields(this auto& s) { return std::tie(s.chan, s.error); }
+    friend bool operator==(const Connected&, const Connected&) = default;
+};
+struct Data {
+    static constexpr Type type = Type::data;
+    ChanId chan{};
+    Bytes data;
+    auto fields(this auto& s) { return std::tie(s.chan, s.data); }
+    friend bool operator==(const Data&, const Data&) = default;
+};
+struct Credit {
+    static constexpr Type type = Type::credit;
+    ChanId chan{};
+    std::uint32_t bytes = 0;
+    auto fields(this auto& s) { return std::tie(s.chan, s.bytes); }
+    friend bool operator==(const Credit&, const Credit&) = default;
+};
+struct Shut {
+    static constexpr Type type = Type::shut;
+    enum class How : std::uint8_t { writes = 0, both = 1 };
+    ChanId chan{};
+    How how = How::both;
+    auto fields(this auto& s) { return std::tie(s.chan, s.how); }
+    friend bool operator==(const Shut&, const Shut&) = default;
+};
+struct Port {
+    enum class Proto : std::uint8_t { tcp = 0, udp = 1 };
+    Proto proto = Proto::tcp;
+    std::uint16_t port = 0;
+    std::string program;
+    auto fields(this auto& s) { return std::tie(s.proto, s.port, s.program); }
+    friend bool operator==(const Port&, const Port&) = default;
+};
+struct Ports {
+    static constexpr Type type = Type::ports;
+    TabId tab{};
+    std::vector<Port> list;
+    auto fields(this auto& s) { return std::tie(s.list); }
+    friend bool operator==(const Ports&, const Ports&) = default;
+};
+
+struct Error {
+    static constexpr Type type = Type::error;
+    TabId tab{};   ///< none: about the link
+    std::uint32_t code = 0;
+    std::string text;
+    auto fields(this auto& s) { return std::tie(s.code, s.text); }
+    friend bool operator==(const Error&, const Error&) = default;
+};
+struct Bye {
+    static constexpr Type type = Type::bye;
+    auto fields(this auto&) { return std::tie(); }
+    friend bool operator==(const Bye&, const Bye&) = default;
+};
+
+/// Terminal -> host. Closed: a host handles exactly these.
+using Up = std::variant<Hello, Open, Attach, In, Size, Ack, Checkpoint, Detach, End, Layout, Claim,   //
+                        Listen, Connect, Connected, Data, Credit, Shut, Error, Bye>;
+/// Host -> terminal. Closed: a terminal handles exactly these.
+using Down = std::variant<Hello, Tabs, Opened, Snapshot, Out, Sized, Ended, Meta, Layout, Handoff,   //
+                          Listening, Connect, Connected, Data, Credit, Shut, Ports, Error, Bye>;
+
+// ── concepts ────────────────────────────────────────────────────────────────
+
+template <class T>
+concept Record = requires(T& t, const T& c) { t.fields(); c.fields(); };
+
+template <class M>
+concept Message = Record<M> && requires { { M::type } -> std::convertible_to<Type>; };
+
+/// Bound to one tab: its id rides in the frame header.
+template <class M>
+concept TabBound = Message<M> && requires(M m) { { m.tab } -> std::same_as<TabId&>; };
+
+// ── the codec, derived from fields() ────────────────────────────────────────
+
+namespace wire {
+
+template <class T> struct is_vector : std::false_type {};
+template <class T> struct is_vector<std::vector<T>> : std::true_type {};
+template <class T> struct is_pair : std::false_type {};
+template <class A, class B> struct is_pair<std::pair<A, B>> : std::true_type {};
+
+template <class T>
+concept Fixed = std::is_integral_v<T> || std::is_enum_v<T>;
+
+/// The unsigned integer a Fixed field travels as.
+template <class T> struct carrier { using type = std::make_unsigned_t<T>; };
+template <class T> requires std::is_enum_v<T> struct carrier<T> { using type = std::make_unsigned_t<std::underlying_type_t<T>>; };
+template <class T> using carrier_t = typename carrier<T>::type;
+
+// declared first: each overload finds the others whatever order they nest in
+template <Fixed T> void put(std::string& o, T v);
+inline void put(std::string& o, const std::string& s);
+inline void put(std::string& o, const Bytes& b);
+template <class A, class B> void put(std::string& o, const std::pair<A, B>& p);
+template <class T> void put(std::string& o, const std::vector<T>& v);
+template <Record R> void put(std::string& o, const R& r);
+
+template <Fixed T>
+void put(std::string& o, T v) {
+    using U = carrier_t<T>;
+    const auto u = static_cast<U>(v);
+    for (std::size_t i = 0; i < sizeof(U); ++i) o.push_back(static_cast<char>((static_cast<std::uint64_t>(u) >> (8 * i)) & 0xff));
+}
+inline void put(std::string& o, const std::string& s) {
+    put(o, static_cast<std::uint32_t>(s.size()));
+    o.append(s);
+}
+inline void put(std::string& o, const Bytes& b) { o.append(b.data); }
+template <class A, class B>
+void put(std::string& o, const std::pair<A, B>& p) {
+    put(o, p.first);
+    put(o, p.second);
+}
+template <class T>
+void put(std::string& o, const std::vector<T>& v) {
+    put(o, static_cast<std::uint32_t>(v.size()));
+    for (const T& x : v) put(o, x);
+}
+template <Record R>
+void put(std::string& o, const R& r) {
+    std::apply([&](const auto&... f) { (put(o, f), ...); }, r.fields());
+}
+
+/// Reads a body. Past the end every field reads as its zero value and
+/// ok() turns false -- which a decoder accepts: missing tails are defaults.
+class Reader {
+  public:
+    explicit Reader(std::string_view s) noexcept : s_(s) {}
+    [[nodiscard]] bool ok() const noexcept { return ok_; }
+    [[nodiscard]] std::size_t left() const noexcept { return s_.size() - at_; }
+
+    template <Fixed T>
+    void get(T& v) {
+        using U = carrier_t<T>;
+        if (left() < sizeof(U)) { fail(); v = T{}; return; }
+        std::uint64_t u = 0;
+        for (std::size_t i = 0; i < sizeof(U); ++i)
+            u |= static_cast<std::uint64_t>(static_cast<unsigned char>(s_[at_ + i])) << (8 * i);
+        at_ += sizeof(U);
+        v = static_cast<T>(static_cast<U>(u));
+    }
+    void get(std::string& s) {
+        std::uint32_t n = 0;
+        get(n);
+        if (!ok_ || left() < n) { fail(); s.clear(); return; }
+        s.assign(s_.substr(at_, n));
+        at_ += n;
+    }
+    void get(Bytes& b) {
+        b.data.assign(s_.substr(at_));
+        at_ = s_.size();
+    }
+    template <class A, class B>
+    void get(std::pair<A, B>& p) {
+        get(p.first);
+        get(p.second);
+    }
+    template <class T>
+    void get(std::vector<T>& v) {
+        std::uint32_t n = 0;
+        get(n);
+        v.clear();
+        // every element costs at least a byte: a count past what is left is
+        // damage, not an allocation to make
+        if (!ok_ || n > left()) { if (n > left()) fail(); return; }
+        v.reserve(n);
+        for (std::uint32_t i = 0; i < n && ok_; ++i) {
+            T x{};
+            get(x);
+            if (ok_) v.push_back(std::move(x));
+        }
+    }
+    template <Record R>
+    void get(R& r) {
+        std::apply([&](auto&... f) { (get(f), ...); }, r.fields());
+    }
+
+  private:
+    void fail() noexcept { ok_ = false; at_ = s_.size(); }
+    std::string_view s_;
+    std::size_t at_ = 0;
+    bool ok_ = true;
+};
+
+/// `Bytes` only as a message's last field (it takes the rest of the body).
+template <class Tuple, std::size_t... I>
+consteval bool bytes_last(std::index_sequence<I...>) {
+    constexpr std::size_t n = sizeof...(I);
+    return ((!std::is_same_v<std::remove_cvref_t<std::tuple_element_t<I, Tuple>>, Bytes> || I + 1 == n) && ...);
+}
+template <Record R>
+consteval bool well_formed() {
+    using Tuple = decltype(std::declval<R&>().fields());
+    return bytes_last<Tuple>(std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+}
+
+/// Each type at most once in a direction.
+template <class... M>
+consteval bool distinct_types() {
+    constexpr std::array<Type, sizeof...(M)> ts{M::type...};
+    for (std::size_t i = 0; i < ts.size(); ++i)
+        for (std::size_t j = i + 1; j < ts.size(); ++j)
+            if (ts[i] == ts[j]) return false;
+    return true;
+}
+template <class V> struct set_ok;
+template <class... M>
+struct set_ok<std::variant<M...>> {
+    static constexpr bool value = (Message<M> && ...) && (well_formed<M>() && ...) && distinct_types<M...>();
+};
+
+void header(std::string& o, Type t, std::uint64_t tab, std::size_t body);
+
+}  // namespace wire
+
+static_assert(wire::set_ok<Up>::value, "Up: every message well-formed, each type once");
+static_assert(wire::set_ok<Down>::value, "Down: every message well-formed, each type once");
+
+/// The message's frame, header and all.
+template <Message M>
+[[nodiscard]] std::string encode(const M& m) {
+    static_assert(wire::well_formed<M>(), "Bytes must be the last field");
+    std::string body;
+    wire::put(body, m);
+    std::uint64_t tab = 0;
+    if constexpr (TabBound<M>) tab = static_cast<std::uint64_t>(m.tab);
+    std::string f;
+    f.reserve(kHeader + body.size());
+    wire::header(f, M::type, tab, body.size());
+    f.append(body);
+    return f;
+}
+
+/// One frame off the stream, not yet typed.
+struct Frame {
+    Type type{};
+    std::uint64_t tab = 0;
+    std::string body;
+};
+
+/// A frame typed into a direction's set. Unknown (or not in this
+/// direction): nullopt -- skip it, as §3 rule 1 says.
+template <class Set>
+[[nodiscard]] std::optional<Set> decode(const Frame& f) {
+    std::optional<Set> out;
+    [&]<std::size_t... I>(std::index_sequence<I...>) {
+        (void)((std::variant_alternative_t<I, Set>::type == f.type
+                    ? (out.emplace([&] {
+                           using M = std::variant_alternative_t<I, Set>;
+                           M m{};
+                           wire::Reader r{f.body};
+                           r.get(m);
+                           if constexpr (TabBound<M>) m.tab = static_cast<TabId>(f.tab);
+                           return Set{std::in_place_index<I>, std::move(m)};
+                       }()),
+                       true)
+                    : false) ||
+               ...);
+    }(std::make_index_sequence<std::variant_size_v<Set>>{});
+    return out;
+}
+
+/// Splits a byte stream into frames, then types them for one direction.
+template <class Set>
+class Decoder {
+  public:
+    void feed(std::string_view bytes) { buf_.append(bytes); }
+    /// The next message of this direction; unknown frames are skipped.
+    std::optional<Set> next() {
+        while (auto f = frame())
+            if (auto m = decode<Set>(*f)) return m;
+        return std::nullopt;
+    }
+    /// The stream is not THP (a length out of range): close the link.
+    [[nodiscard]] bool bad() const noexcept { return bad_; }
+
+  private:
+    std::optional<Frame> frame();
+    std::string buf_;
+    std::size_t head_ = 0;
+    bool bad_ = false;
+};
+
+/// Shared by both directions' decoders.
+std::optional<Frame> next_frame(std::string& buf, std::size_t& head, bool& bad);
+
+template <class Set>
+std::optional<Frame> Decoder<Set>::frame() {
+    return next_frame(buf_, head_, bad_);
+}
+
+/// Visit with one lambda per message: `std::visit(overload{...}, msg)`.
+template <class... F>
+struct overload : F... {
+    using F::operator()...;
+};
+
+}  // namespace toe::thp
+
+#endif  // TOE_THP_THP_HPP

@@ -64,6 +64,13 @@ add_executable(pack_test pack_test.cpp)
 target_link_libraries(pack_test PRIVATE toe::toe)
 add_test(NAME pack COMMAND pack_test)
 
+# THP (docs/THP.md): every message round-trips, the spec's test vector is
+# byte-exact, the evolution rules hold, and the in-band carrier (base64,
+# keys, the stdin scanner) is exact under any chunking.
+add_executable(thp_test thp_test.cpp)
+target_link_libraries(thp_test PRIVATE toe::toe)
+add_test(NAME thp COMMAND thp_test)
+
 add_executable(graphics_test graphics_test.cpp)
 target_link_libraries(graphics_test PRIVATE toe::toe)
 add_test(NAME graphics COMMAND graphics_test)
