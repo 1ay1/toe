@@ -8,6 +8,7 @@
 
 #include "toe/term/pack.hpp"
 #include "toe/term/paint.hpp"
+#include "toe/term/restore.hpp"
 
 namespace toe::term {
 
@@ -66,6 +67,7 @@ std::string vt_snapshot(const Model &m) {
     }
     if (s.reverse_video()) out += "\x1b[?5h";
     paint_modes(out, s);
+    paint_restore(out, m);   // colours, keyboard stack, tab stops, progress, command marks
     if (!s.window_title().empty()) title(out, 2, s.window_title());
     if (!s.icon_title().empty() && s.icon_title() != s.window_title()) title(out, 1, s.icon_title());
     if (!m.working_dir.empty()) title(out, 7, m.working_dir);   // where the shell is (OSC 7): a host titles tabs by it

@@ -82,7 +82,10 @@ void b64_feed(std::string_view in, std::vector<std::uint8_t> &out, std::uint32_t
         t['_'] = 63;
         return t;
     }();
-    out.reserve(out.size() + in.size() * 3 / 4 + 3);
+    // geometric growth: an exact reserve per chunk copied the whole upload
+    // again for every 4 KB chunk (kitty's icat size) -- quadratic, ~130 ms
+    // for a 4 MB picture
+    if (const std::size_t need = out.size() + in.size() * 3 / 4 + 3; need > out.capacity()) out.reserve(std::max(need, out.capacity() * 2));
     for (char ch : in) {
         const std::int8_t v = table[static_cast<std::uint8_t>(ch)];
         if (v < 0) {

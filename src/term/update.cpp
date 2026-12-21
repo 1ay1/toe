@@ -4,6 +4,7 @@
 // I/O; it only mutates the Model and returns Cmds.
 
 #include "toe/term/update.hpp"
+#include "toe/term/restore.hpp"
 
 #include "toe/term/palette.hpp"
 #include "toe/term/xcolor.hpp"
@@ -450,6 +451,13 @@ void handle_osc(Model &m, std::string_view d, Cmds &out, std::int64_t now_ms, bo
         append_text(n.title, rest.substr(0, semi));
         if (semi != std::string_view::npos) append_text(n.body, rest.substr(semi + 1));
         emit_notify(std::move(n), out);
+    } else if (d.starts_with("toe;cmdlog;")) {
+        // toe's own: a host moved this terminal here, with its command marks
+        // (restore.hpp). Other terminals ignore it.
+        (void)apply_cmdlog(m, d.substr(11));
+    } else if (d.starts_with("toe;picture;")) {
+        // ...and a picture's placements, its pixels sent just before (restore.hpp)
+        (void)apply_picture(m, d.substr(12));
     } else if (d == "133;A" || d.starts_with("133;A;")) {
         // FTCS_PROMPT: a new prompt begins — open a fresh command block, tagged
         // with the cwd known so far.

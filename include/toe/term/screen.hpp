@@ -241,6 +241,9 @@ public:
     [[nodiscard]] const std::vector<std::uint8_t>& kitty_keyboard_stack(bool alt) const noexcept {
         return kitty_stack_[alt ? 1 : 0];
     }
+    /// The tab stops (HTS/TBC), one flag per column: what a host carries to
+    /// another terminal so a program's own stops survive the move.
+    [[nodiscard]] const std::vector<bool>& tab_stops() const noexcept { return tab_stops_; }
     // --- xterm modifyOtherKeys (XTMODKEYS: CSI > 4 ; Pv m) -------------------
     // 0 off (the default), 1 or 2 (or 3): how modified keys are reported. Kept
     // as state so a multiplexer can tell the outer terminal what's in effect.
@@ -1165,6 +1168,12 @@ public:
     // Inline pictures (kitty graphics, sixel, iTerm2). The renderer asks
     // picture_draws() where each lands and reads the pixels from graphics().
     [[nodiscard]] const Graphics &graphics() const noexcept { return graphics_; }
+    // A host moving this terminal (restore.hpp): see Graphics::adopt.
+    bool adopt_picture(std::uint32_t id, bool anonymous, std::uint32_t number, bool transient, std::vector<Placement> placements) {
+        const bool ok = graphics_.adopt(id, anonymous, number, transient, std::move(placements));
+        if (ok) touch();
+        return ok;
+    }
     // Every picture in view this frame -- placements and Unicode
     // placeholder cells -- in draw order (z, then image id).
     [[nodiscard]] std::vector<PictureDraw> picture_draws() const;

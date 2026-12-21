@@ -254,6 +254,12 @@ public:
     // The virtual placement a placeholder names: image id, placement id (0: any).
     [[nodiscard]] const Placement *virtual_placement(std::uint32_t image_id, std::uint32_t placement_id) const;
 
+    // A host moving this terminal (restore.hpp): image `id`, just sent here
+    // as a kitty transmission, becomes the one it was there -- anonymous
+    // again if it was (`anonymous`), its I= number, transient -- and is placed
+    // where it was (rows relative to the first live row). False: no such image.
+    bool adopt(std::uint32_t id, bool anonymous, std::uint32_t number, bool transient, std::vector<Placement> placements);
+
 private:
     // One parsed control block: every key's value, by its letter.
     struct Cmd {

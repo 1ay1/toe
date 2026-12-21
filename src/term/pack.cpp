@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "toe/term/paint.hpp"
+#include "toe/term/restore.hpp"
 #include "toe/term/screen.hpp"
 
 namespace toe::term {
@@ -160,6 +161,7 @@ void tail_of(std::string &out, const Model &m) {
     const auto st = s.cursor_state();
     if (st.top != 0 || st.bottom != rows - 1) out += "\x1b[" + std::to_string(st.top + 1) + ";" + std::to_string(st.bottom + 1) + "r";
     paint_modes(out, s);
+    paint_restore(out, m);   // colours, keyboard stack, tab stops, progress, command marks
     paint_cursor_state(out, s);
     if (!m.title.empty()) out += "\x1b]2;" + m.title + "\x1b\\";
     if (!m.working_dir.empty()) out += "\x1b]7;" + m.working_dir + "\x1b\\";   // where the shell is

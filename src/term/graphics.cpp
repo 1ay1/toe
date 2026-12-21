@@ -415,6 +415,22 @@ void Graphics::evict(std::size_t need, std::uint64_t keep) {
 
 // ── placing ──
 
+bool Graphics::adopt(std::uint32_t id, bool anonymous, std::uint32_t number, bool transient, std::vector<Placement> placements) {
+    Image *img = find_id(id);
+    if (img == nullptr) return false;
+    if (anonymous) img->id = 0;
+    img->number = number;
+    img->transient = transient;
+    for (Placement &p : placements) {
+        p.image = img->key;
+        p.image_id = img->id;
+        p.parent = 0;   // (a relative placement comes back where it was, on its own)
+        (void)place(std::move(p));
+    }
+    ++revision_;
+    return true;
+}
+
 std::uint64_t Graphics::place(Placement &&pl) {
     if (pl.placement_id != 0) {
         for (auto &e : placements_) {
