@@ -91,7 +91,7 @@ std::optional<std::string> decode_base64(std::string_view in) {
         if (pad == 1 && in[i + 2] == '=') return std::nullopt;   // "x=y=" is not padding
         std::uint32_t n = 0;
         for (int k = 0; k < 4 - pad; ++k) {
-            const std::int8_t v = kValue[static_cast<unsigned char>(in[i + k])];
+            const std::int8_t v = kValue[static_cast<unsigned char>(in[i + static_cast<std::size_t>(k)])];
             if (v < 0) return std::nullopt;
             n |= static_cast<std::uint32_t>(v) << (18 - 6 * k);
         }
@@ -161,12 +161,40 @@ void Scanner::feed(std::string_view bytes, std::vector<Piece>& out) {
         out.push_back(Piece{Piece::Kind::text, std::move(text_)});
         text_.clear();
     };
-    for (const char c : bytes) {
+    std::size_t i = 0;
+    while (i < bytes.size()) {
+        // the common states take whole runs: everything up to the next ESC
+        if (state_ == State::text) {
+            const std::size_t e = bytes.find('\x1b', i);
+            text(bytes.substr(i, e == std::string_view::npos ? std::string_view::npos : e - i));
+            if (e == std::string_view::npos) break;
+            state_ = State::esc;
+            i = e + 1;
+            continue;
+        }
+        if (state_ == State::apc) {
+            const std::size_t e = bytes.find('\x1b', i);
+            const std::size_t run = (e == std::string_view::npos ? bytes.size() : e) - i;
+            if (apc_.size() + run > kMaxApc) {   // no THP string is this long: not ours, give it back
+                const std::size_t fits = kMaxApc - apc_.size();
+                apc_.append(bytes.substr(i, fits));
+                text(kEsc);
+                text(apc_);
+                apc_.clear();
+                state_ = State::text;
+                i += fits;
+                continue;
+            }
+            apc_.append(bytes.substr(i, run));
+            if (e == std::string_view::npos) break;
+            state_ = State::apc_esc;
+            i = e + 1;
+            continue;
+        }
+        const char c = bytes[i++];
         switch (state_) {
             case State::text:
-                if (c == '\x1b') state_ = State::esc;
-                else text_ += c;
-                break;
+            case State::apc: break;   // taken above
             case State::esc:
                 if (c == '_') {
                     state_ = State::apc;
@@ -177,19 +205,6 @@ void Scanner::feed(std::string_view bytes, std::vector<Piece>& out) {
                     text_ += '\x1b';
                     text_ += c;
                     state_ = State::text;
-                }
-                break;
-            case State::apc:
-                if (c == '\x1b') {
-                    state_ = State::apc_esc;
-                } else if (apc_.size() >= kMaxApc) {   // no THP string is this long: not ours, give it back
-                    text(kEsc);
-                    text(apc_);
-                    text_ += c;
-                    apc_.clear();
-                    state_ = State::text;
-                } else {
-                    apc_ += c;
                 }
                 break;
             case State::apc_esc:

@@ -144,6 +144,47 @@ int main() {
         ok(h.cap("window") == "65536" && h.cap("checkpoint") == "" && !h.cap("layout") && !h.cap("win"),
            "thp: caps read as name / name=value");
     }
+    {
+        // records grow too (§3 `rec`): a list of an older, shorter TabInfo
+        // and a newer, longer one -- each element read within its own length
+        const TabInfo a{.id = 1, .title = "old", .cols = 80, .rows = 24, .at = 9, .place = "dev"};
+        const TabInfo b{.id = 2, .title = "new", .cols = 100, .rows = 30, .at = 7};
+        std::string body;
+        wire::put(body, std::uint32_t{2});
+        {   // a: an older peer's record, without its last field (place)
+            std::string r;
+            wire::put(r, a.id); wire::put(r, a.title); wire::put(r, a.cwd); wire::put(r, a.program);
+            wire::put(r, a.cols); wire::put(r, a.rows); wire::put(r, a.state); wire::put(r, a.at);
+            wire::put(body, static_cast<std::uint32_t>(r.size()));
+            body += r;
+        }
+        {   // b: a newer peer's record, with a field this side does not know
+            std::string r;
+            wire::put_fields(r, b);
+            wire::put(r, std::string{"from the future"});
+            wire::put(body, static_cast<std::uint32_t>(r.size()));
+            body += r;
+        }
+        std::string w;
+        wire::header(w, Type::tabs, 0, body.size());
+        w += body;
+        Decoder<Down> d;
+        d.feed(w);
+        const auto m = d.next();
+        const auto* t2 = m ? std::get_if<Tabs>(&*m) : nullptr;
+        ok(t2 != nullptr && t2->list.size() == 2 && t2->list[0].title == "old" && t2->list[0].at == 9 &&
+               t2->list[0].place.empty() && t2->list[1].title == "new" && t2->list[1].cols == 100 && t2->list[1].at == 7,
+           "thp: a record in a list may be shorter (defaults) or longer (stepped over) than this side's");
+        // a record length past the body is damage: the list reads as what came before it
+        std::string cut = encode(Tabs{.list = {a, b}});
+        const std::size_t first = kHeader + 4;   // the first record's length
+        cut[first] = '\xff';
+        cut[first + 1] = '\xff';
+        Decoder<Down> dd;
+        dd.feed(cut);
+        const auto mm = dd.next();
+        ok(mm && std::get<Tabs>(*mm).list.empty() && !dd.bad(), "thp: a record length past the body is damage, not a read past it");
+    }
 
     // ── in-band (§2.2, §4.2) ──────────────────────────────────────────────────────
     namespace ib = toe::thp::inband;

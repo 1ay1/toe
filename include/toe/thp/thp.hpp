@@ -91,7 +91,8 @@ struct TabInfo {
     std::uint16_t cols = 0, rows = 0;
     State state = State::free;
     std::uint64_t at = 0;   ///< output produced so far
-    auto fields(this auto& s) { return std::tie(s.id, s.title, s.cwd, s.program, s.cols, s.rows, s.state, s.at); }
+    std::string place;      ///< "": the host's own; else where a relay reaches it (§11), e.g. "dev"
+    auto fields(this auto& s) { return std::tie(s.id, s.title, s.cwd, s.program, s.cols, s.rows, s.state, s.at, s.place); }
     friend bool operator==(const TabInfo&, const TabInfo&) = default;
 };
 
@@ -122,7 +123,8 @@ struct Open {
     std::vector<std::string> argv;   ///< empty: the host's default shell
     Env env;                         ///< on top of the host's own
     std::uint8_t flags = 0;
-    auto fields(this auto& s) { return std::tie(s.req, s.cols, s.rows, s.cwd, s.argv, s.env, s.flags); }
+    std::string place;               ///< "": here; else a place this relay reaches (caps `relay`, §11)
+    auto fields(this auto& s) { return std::tie(s.req, s.cols, s.rows, s.cwd, s.argv, s.env, s.flags, s.place); }
     friend bool operator==(const Open&, const Open&) = default;
 };
 struct Opened {
@@ -405,9 +407,21 @@ void put(std::string& o, const std::vector<T>& v) {
     put(o, static_cast<std::uint32_t>(v.size()));
     for (const T& x : v) put(o, x);
 }
+/// A message's own fields, in order (the frame's length bounds them).
+template <Record R>
+void put_fields(std::string& o, const R& r) {
+    std::apply([&](const auto&... f) { (put(o, f), ...); }, r.fields());
+}
+/// A record inside a body (a list's element, a field): `len:u32` and its
+/// fields, so a record can grow as a message can -- a reader takes the
+/// fields it knows and steps over the rest (§3, `rec`).
 template <Record R>
 void put(std::string& o, const R& r) {
-    std::apply([&](const auto&... f) { (put(o, f), ...); }, r.fields());
+    const std::size_t at = o.size();
+    put(o, std::uint32_t{0});
+    put_fields(o, r);
+    const auto n = static_cast<std::uint32_t>(o.size() - at - 4);
+    for (std::size_t i = 0; i < 4; ++i) o[at + i] = static_cast<char>((n >> (8 * i)) & 0xff);
 }
 
 /// Reads a body. Past the end every field reads as its zero value and
@@ -461,9 +475,22 @@ class Reader {
             if (ok_) v.push_back(std::move(x));
         }
     }
+    /// A message's own fields (missing tail: defaults).
+    template <Record R>
+    void get_fields(R& r) {
+        std::apply([&](auto&... f) { (get(f), ...); }, r.fields());
+    }
+    /// A record inside a body: its length, then its fields read within it
+    /// -- a short (older) record reads its tail as defaults, a longer
+    /// (newer) one's extra fields are stepped over.
     template <Record R>
     void get(R& r) {
-        std::apply([&](auto&... f) { (get(f), ...); }, r.fields());
+        std::uint32_t n = 0;
+        get(n);
+        if (!ok_ || left() < n) { fail(); r = R{}; return; }
+        Reader in{s_.substr(at_, n)};
+        in.get_fields(r);
+        at_ += n;
     }
 
   private:
@@ -507,18 +534,25 @@ void header(std::string& o, Type t, std::uint64_t tab, std::size_t body);
 static_assert(wire::set_ok<Up>::value, "Up: every message well-formed, each type once");
 static_assert(wire::set_ok<Down>::value, "Down: every message well-formed, each type once");
 
+/// Append the message's frame to `out` (one pass: the body is written in
+/// place and the length patched after; a queue appends without a copy).
+template <Message M>
+void encode_into(std::string& out, const M& m) {
+    static_assert(wire::well_formed<M>(), "Bytes must be the last field");
+    std::uint64_t tab = 0;
+    if constexpr (TabBound<M>) tab = static_cast<std::uint64_t>(m.tab);
+    const std::size_t at = out.size();
+    wire::header(out, M::type, tab, 0);
+    wire::put_fields(out, m);
+    const auto len = static_cast<std::uint32_t>(out.size() - at - 4);
+    for (std::size_t i = 0; i < 4; ++i) out[at + i] = static_cast<char>((len >> (8 * i)) & 0xff);
+}
+
 /// The message's frame, header and all.
 template <Message M>
 [[nodiscard]] std::string encode(const M& m) {
-    static_assert(wire::well_formed<M>(), "Bytes must be the last field");
-    std::string body;
-    wire::put(body, m);
-    std::uint64_t tab = 0;
-    if constexpr (TabBound<M>) tab = static_cast<std::uint64_t>(m.tab);
     std::string f;
-    f.reserve(kHeader + body.size());
-    wire::header(f, M::type, tab, body.size());
-    f.append(body);
+    encode_into(f, m);
     return f;
 }
 
@@ -540,7 +574,7 @@ template <class Set>
                            using M = std::variant_alternative_t<I, Set>;
                            M m{};
                            wire::Reader r{f.body};
-                           r.get(m);
+                           r.get_fields(m);
                            if constexpr (TabBound<M>) m.tab = static_cast<TabId>(f.tab);
                            return Set{std::in_place_index<I>, std::move(m)};
                        }()),
@@ -562,6 +596,9 @@ class Decoder {
             if (auto m = decode<Set>(*f)) return m;
         return std::nullopt;
     }
+    /// The next frame, untyped (a relay forwarding it, or a peer that must
+    /// read an older layout itself); next() and raw() share the stream.
+    std::optional<Frame> raw() { return frame(); }
     /// The stream is not THP (a length out of range): close the link.
     [[nodiscard]] bool bad() const noexcept { return bad_; }
     /// Bytes fed but not yet framed (a frame still arriving). A host that

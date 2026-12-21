@@ -75,8 +75,14 @@ Terminals that do not support THP ignore APC strings, which is the
 behaviour ECMA-48 prescribes. Bytes outside frames, in either direction,
 keep their ordinary meaning in the tab that carries the link.
 
-In-band adds about 34 % overhead, and ssh compression removes most of it. A
-terminal MAY move to a direct transport when it can open one (§4.3).
+In-band adds about 34 % overhead (base64 plus framing). An APC string can
+only carry printable ASCII, so no encoding gets below about 22 %. ssh
+compression (`-C`, off by default) wins most of it back. The overhead
+matters little in practice: interactive output is small, bulk output is
+capped by skip-ahead (§7), and a terminal SHOULD move to a direct
+transport, which is binary, as soon as it can open one (§4.3). In-band is
+meant as the bootstrap, and as the fallback where no second connection is
+possible (`docker exec`, serial lines, one-time-password jump hosts).
 
 ### 2.3 Handoff (same machine)
 
@@ -139,6 +145,7 @@ frame := len:u32  type:u8  tab:u64  body:byte[len - 9]
 | `str` | `n:u32` then `n` bytes of UTF-8 |
 | `list<T>` | `n:u32` then `n` × `T` |
 | `pair` | `str str` |
+| `rec` | `n:u32` then a record's fields in `n` bytes (`TabInfo`, `Port`, wherever they appear) |
 | `bytes` | the rest of the body. Only ever the last field. |
 
 **Evolution rules.** These rules are what keep versions additive.
@@ -149,6 +156,9 @@ frame := len:u32  type:u8  tab:u64  body:byte[len - 9]
 3. A receiver ignores trailing bytes it does not understand.
 4. Types `0x01–0x7f` belong to this spec. Types `0x80–0xff` are extensions,
    used only after both sides list that extension's name in `caps`.
+
+Rules 2 and 3 hold for a record too, inside its own `n` bytes: a record
+may gain fields like a body may, even as an element of a list.
 
 A peer never refuses another peer for being newer. It only refuses one that
 is older than a version it truly needs, and says so in an `error`.
@@ -209,7 +219,7 @@ frame's `tab` is 0.
 |---|---|---|---|---|
 | 0x01 | `hello` | ↔ | — | `version:u16` `who:str` `place:str` `caps:list<str>` |
 | 0x02 | `tabs` | H→T | — | `list<TabInfo>`, the host's tabs, sent after `hello` and on every change |
-| 0x03 | `open` | T→H | — | `req:u32` `cols:u16` `rows:u16` `cwd:str` `argv:list<str>` `env:list<pair>` `flags:u8` |
+| 0x03 | `open` | T→H | — | `req:u32` `cols:u16` `rows:u16` `cwd:str` `argv:list<str>` `env:list<pair>` `flags:u8` `place:str` |
 | 0x04 | `opened` | H→T | new id, or 0 | `req:u32` `error:str` |
 | 0x05 | `attach` | T→H | ✓ | `cols:u16` `rows:u16` `have:u64` `formats:list<str>` `flags:u8` (1: handoff, §2.3) |
 | 0x06 | `snapshot` | H→T | ✓ | `at:u64` `format:str` `cols:u16` `rows:u16` `data:bytes` |
@@ -238,8 +248,9 @@ frame's `tab` is 0.
 | 0x7f | `bye` | ↔ | — | — |
 
 ```
-TabInfo := id:u64 title:str cwd:str program:str cols:u16 rows:u16 state:u8 at:u64
+TabInfo := id:u64 title:str cwd:str program:str cols:u16 rows:u16 state:u8 at:u64 place:str
 Port    := proto:u8 (0 tcp, 1 udp) port:u16 program:str
+(each travels as a `rec`: its length first)
 state   := 0 free | 1 shown elsewhere | 2 ended
 open.flags := bit 0 ephemeral: end the tab when the link that opened it closes, unless claimed
 ```
@@ -247,6 +258,9 @@ open.flags := bit 0 ephemeral: end the tab when the link that opened it closes, 
 **Field notes**
 
 - `argv` empty means the host's default shell.
+- `open.place` empty means the host itself. A relay (caps `relay`) opens
+  the tab at that place instead, and answers with its own id for it. A
+  terminal sets it only when the host lists `relay`.
 - `env` is added on top of the host's own environment.
 - `who` names the software, for example `hand 0.5.0`.
 - `place` is how the host names its machine, for example `dev`. It is shown
@@ -261,6 +275,11 @@ open.flags := bit 0 ephemeral: end the tab when the link that opened it closes, 
   - `channels`: the host serves §13.
   - `agent=<path>`: the host's stable agent socket (§13.3); tabs it opens
     get `SSH_AUTH_SOCK` set to it.
+  - `instance=<token>`: names this run of the host. Tab ids and offsets
+    mean something only within one instance, so a terminal that reconnects
+    and finds a new instance knows the old tabs are gone (the machine
+    rebooted), rather than mistaking new tabs for old ones.
+  - `relay`: the host relays other places (§11) and honours `open.place`.
   - `x-<vendor>-<name>`: extensions.
 
 ### 5.1 A tab's life, as types
@@ -380,8 +399,24 @@ A terminal may itself be a host. hand's keeper, for example, relays dev's
 tabs to the hand window.
 
 - Ids are per link. A relay maps them.
-- `place` composes with `/`, for example `dev/pi`.
-- A relay MUST keep the offsets end to end, so resume works across hops.
+- A relay lists each relayed tab with `TabInfo.place` set to where it runs
+  (`dev`). Places compose with `/`: dev's keeper relaying pi gives `pi`,
+  and the keeper on your machine relaying that tab gives `dev/pi`. A
+  host's own tabs have place `""`.
+- **Hop by hop.** A relay is a full host to its terminals. It keeps each
+  relayed tab's output, offsets and checkpoints as it keeps its own, and it
+  resumes its upstream link by the upstream's offsets (`attach.have`). So a
+  terminal that reconnects to the relay needs no network at all, and a
+  dropped upstream link costs no downstream redraw.
+- **Resync.** When the upstream sends a `snapshot` in the middle of a
+  stream (it skipped ahead, or could not resume), the relay passes it on as
+  output: `ESC c`, `CSI 3 J`, then the snapshot's `vt` bytes. Downstream
+  offsets stay contiguous; the screen is exact again from there.
+- A relay does not forward `checkpoint` upstream. Its terminals' checkpoints
+  cover its own copy; the upstream host covers its output itself (it has an
+  emulator, or keeps output from 0). Screens do not cross the network twice.
+- Keys typed while the upstream link is down are dropped, not queued: a
+  late `rm` is worse than a lost one.
 
 ## 12. Conformance
 
