@@ -39,7 +39,7 @@ Screen::Screen(Extent size) : size_{fit_size(size)} {
     scroll_right_ = size_.cols - 1;
     lr_margins_ = false;
     ring_.reset(size_.rows, size_.cols, ring_spare(), Cell{});
-    row_epoch_.assign(static_cast<std::size_t>(std::max(size_.rows, 0)), 0);
+    reset_epochs();
     reset_tab_stops();
 }
 
@@ -273,7 +273,7 @@ void Screen::resize(Extent size, std::int64_t keep_from) {
         tab_stops_[static_cast<std::size_t>(c)] = true;
     }
     clamp_cursor();
-    row_epoch_.assign(static_cast<std::size_t>(std::max(size_.rows, 0)), 0);
+    reset_epochs();
     // (Line attributes are the rows': a reflow builds its rows single width,
     // the alternate screen's crop keeps each row's.)
     stamp_all();
@@ -1766,11 +1766,11 @@ void Screen::scroll_up(std::int32_t n) {
             for (std::int32_t t = tail - 1; t >= 0; --t) ring_.copy_view_row(scroll_bottom_ + 1 + t, scroll_bottom_ - n + 1 + t);
             for (std::int32_t r = scroll_bottom_ - n + 1; r <= scroll_bottom_; ++r) ring_.blank_view_row(r, blank);
         }
-        // Rows below a top-anchored region were put back as they were: not
+        // Each row's token goes up with it (only the opened rows are new);
+        // rows below a top-anchored region were put back as they were: not
         // changed (zero's bar lives there -- stamping it redrew the bar after
         // every line of a flood, 600 bytes a frame).
-        if (top_anchored) stamp_range(0, scroll_bottom_);
-        else stamp_all();
+        slide_stamps(0, scroll_bottom_, n);
         touch();
         return;
     }
@@ -1784,7 +1784,7 @@ void Screen::scroll_up(std::int32_t n) {
     const Cell blank = blank_cell();
     ring_.rotate_view_up(scroll_top_, scroll_bottom_, n);
     for (std::int32_t row = scroll_bottom_ - n + 1; row <= scroll_bottom_; ++row) ring_.blank_view_row(row, blank);
-    stamp_range(scroll_top_, scroll_bottom_);
+    slide_stamps(scroll_top_, scroll_bottom_, n);
     touch();
 }
 
@@ -1932,7 +1932,7 @@ void Screen::scroll_down(std::int32_t n) {
     ring_.rotate_view_down(scroll_top_, scroll_bottom_, n);
     for (std::int32_t r = scroll_top_; r < scroll_top_ + n; ++r)
         ring_.blank_view_row(r, blank_cell());
-    stamp_range(scroll_top_, scroll_bottom_);
+    slide_stamps(scroll_top_, scroll_bottom_, -n);
     touch();
 }
 

@@ -9,6 +9,9 @@
 //
 //   row_version(r) unchanged and nonzero  =>  row r's cells are unchanged
 //   history_epoch() unchanged             =>  every history row is unchanged
+//   two live rows, any time, with one nonzero row_version  =>  equal cells
+//     (a token names content, not a place: a renderer may draw a scrolled
+//     row from the cache entry of the token it carried up)
 //
 // Deterministic (fixed seeds) so a failure reproduces.
 
@@ -16,6 +19,7 @@
 
 #include <cstdio>
 #include <cstdint>
+#include <map>
 #include <random>
 #include <string>
 #include <vector>
@@ -93,6 +97,7 @@ int main() {
         term::Config cfg;
         cfg.scrollback_lines = 40;
         term::Model m{cfg, Extent{24, 10}};
+        std::map<std::uint64_t, std::vector<term::Cell>> named;   // every token seen, and the cells it named
         for (int step = 0; step < 300; ++step) {
             const auto live0 = live_rows(m);
             const auto hist0 = history_rows(m);
@@ -109,7 +114,37 @@ int main() {
                 m.screen.resize(Extent{8 + static_cast<std::int32_t>(rng() % 30), 3 + static_cast<std::int32_t>(rng() % 12)});
             }
             check(m, live0, hist0, ver0, he0, m, "random stream", seed, step);
+            if (m.screen.scroll_offset() == 0) {
+                const auto live1 = live_rows(m);
+                const auto ver1 = versions(m);
+                for (std::size_t r = 0; r < live1.size(); ++r) {
+                    if (ver1[r] == 0) continue;
+                    const auto [it, fresh] = named.try_emplace(ver1[r], live1[r]);
+                    if (!fresh && it->second != live1[r]) {
+                        std::printf("FAIL token (seed %u step %d): row %zu carries token %llu, which named other cells\n", seed, step, r,
+                                    static_cast<unsigned long long>(ver1[r]));
+                        ++failures;
+                        break;
+                    }
+                }
+            }
             if (failures > 5) break;
+        }
+    }
+    {   // a line of output under a full screen: every row's token goes up
+        // with it, and only the opened row gets a new one
+        term::Config cfg;
+        cfg.scrollback_lines = 100;
+        term::Model m{cfg, Extent{20, 6}};
+        for (int i = 0; i < 10; ++i) (void)term::feed_output(m, "line " + std::to_string(i) + "\r\n");
+        const auto v0 = versions(m);
+        (void)term::feed_output(m, "next\r\n");
+        const auto v1 = versions(m);
+        bool moved = true;
+        for (std::size_t r = 0; r + 2 < v1.size(); ++r) moved = moved && v1[r] != 0 && v1[r] == v0[r + 1];
+        if (!moved) {
+            std::printf("FAIL a full-screen scroll did not carry the rows' tokens up with them\n");
+            ++failures;
         }
     }
     {   // A region from the top scrolls into history; the row below it (zero's

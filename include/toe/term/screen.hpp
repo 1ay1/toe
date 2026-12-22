@@ -611,13 +611,21 @@ public:
     // Returns 0 ("unknown — please rehash") when scrolled into history, where
     // the fast path isn't worth the complexity. Live rows carry a per-row epoch
     // bumped by every mutation that writes them.
+    //
+    // A token names CONTENT, not a position: two live rows with the same
+    // nonzero token hold the same cells, and a row that scrolls takes its
+    // token with it. So a renderer that caches a row by its token alone
+    // draws a scrolled screen from rows it already has -- a line of output
+    // under a full screen rebuilds one row, not all of them.
     [[nodiscard]] std::uint64_t row_version(std::int32_t vrow) const noexcept {
         if (scroll_offset_ != 0) return 0;
         if (vrow < 0 || vrow >= size_.rows) return 0;
         // The row's own epoch OR the last screen-wide stamp, whichever is newer,
-        // so stamp_all() can be O(1) (bump all_stamp_) instead of O(rows).
-        const std::uint64_t e = row_epoch_[static_cast<std::size_t>(vrow)];
-        return e > all_stamp_ ? e : all_stamp_;
+        // so stamp_all() can be O(1) (bump all_stamp_) instead of O(rows) --
+        // told apart per row (bit 63: never an epoch's), so tokens stay unique.
+        const std::uint64_t e = epoch_at(vrow);
+        if (e > all_stamp_) return e;
+        return all_stamp_ == 0 ? 0 : (1ull << 63) | (all_stamp_ << 20) | static_cast<std::uint64_t>(vrow);
     }
 
     // Changes whenever any scrollback row can have changed (see
@@ -817,28 +825,77 @@ private:
     // Each live grid row carries a 64-bit epoch drawn from a monotonic global
     // sequence; a write to the row stamps it with a fresh value. The renderer
     // reads row_version() to skip re-fingerprinting rows that didn't change.
+    // Stored as a ring (row r at (epoch_base_ + r) % rows), so a full-screen
+    // scroll moves every row's epoch with it in O(1), like the rows' own ring.
     std::vector<std::uint64_t> row_epoch_{};
+    std::size_t epoch_base_{0};
     std::uint64_t epoch_seq_{1};
     std::uint64_t all_stamp_{0}; // last screen-wide stamp (O(1) stamp_all)
+    bool all_pending_{false};    // rows may still be under all_stamp_: made their own before they move
+    [[nodiscard]] std::uint64_t& epoch_at(std::int32_t r) noexcept {
+        std::size_t i = epoch_base_ + static_cast<std::size_t>(r);
+        if (i >= row_epoch_.size()) i -= row_epoch_.size();
+        return row_epoch_[i];
+    }
+    [[nodiscard]] std::uint64_t epoch_at(std::int32_t r) const noexcept {
+        std::size_t i = epoch_base_ + static_cast<std::size_t>(r);
+        if (i >= row_epoch_.size()) i -= row_epoch_.size();
+        return row_epoch_[i];
+    }
+    void reset_epochs() {
+        row_epoch_.assign(static_cast<std::size_t>(std::max(size_.rows, 0)), 0);
+        epoch_base_ = 0;
+    }
     void stamp(std::int32_t live_row) noexcept {
         if (live_row >= 0 && live_row < static_cast<std::int32_t>(row_epoch_.size()))
-            row_epoch_[static_cast<std::size_t>(live_row)] = ++epoch_seq_;
+            epoch_at(live_row) = ++epoch_seq_;
     }
-    // Stamp a contiguous range of rows [lo, hi] (inclusive) with ONE fresh
-    // epoch. Used by region scrolls / insert-delete-lines so only the rows that
-    // actually moved are re-fingerprinted by the renderer — vs stamp_all(), which
-    // invalidates the whole grid and makes the renderer re-upload every row.
+    // Stamp a contiguous range of rows [lo, hi] (inclusive), each with its own
+    // fresh epoch (tokens name content: two rows never share one). Used by
+    // insert-delete-lines and margin scrolls so only the rows that actually
+    // moved are re-fingerprinted -- vs stamp_all(), the whole grid.
     void stamp_range(std::int32_t lo, std::int32_t hi) noexcept {
-        const std::uint64_t e = ++epoch_seq_;
         const std::int32_t n = static_cast<std::int32_t>(row_epoch_.size());
         if (lo < 0) lo = 0;
         if (hi >= n) hi = n - 1;
         for (std::int32_t r = lo; r <= hi; ++r)
-            row_epoch_[static_cast<std::size_t>(r)] = e;
+            epoch_at(r) = ++epoch_seq_;
+    }
+    // Rows [lo, hi] scrolled by n (n > 0: up, toward lo; n < 0: down): each
+    // row's epoch travels with it, and only the |n| rows that open are new.
+    // Rows still under a screen-wide stamp get epochs of their own first
+    // (their tokens named positions; they are about to move) -- once per
+    // stamp_all, so a flood's every line costs O(n), not O(rows).
+    void slide_stamps(std::int32_t lo, std::int32_t hi, std::int32_t n) noexcept {
+        const std::int32_t rows = static_cast<std::int32_t>(row_epoch_.size());
+        if (lo < 0) lo = 0;
+        if (hi >= rows) hi = rows - 1;
+        if (hi < lo || n == 0) return;
+        const std::int32_t span = hi - lo + 1, k = n > 0 ? n : -n;
+        if (all_pending_) {
+            for (std::int32_t r = 0; r < rows; ++r)
+                if (auto& e = epoch_at(r); e <= all_stamp_) e = ++epoch_seq_;
+            all_pending_ = false;
+        }
+        if (k >= span) {
+            stamp_range(lo, hi);
+            return;
+        }
+        if (lo == 0 && hi == rows - 1) {   // the whole screen: the ring turns
+            const auto sz = static_cast<std::size_t>(rows);
+            epoch_base_ = n > 0 ? (epoch_base_ + static_cast<std::size_t>(k)) % sz : (epoch_base_ + sz - static_cast<std::size_t>(k)) % sz;
+        } else if (n > 0) {
+            for (std::int32_t r = lo; r + k <= hi; ++r) epoch_at(r) = epoch_at(r + k);
+        } else {
+            for (std::int32_t r = hi; r - k >= lo; --r) epoch_at(r) = epoch_at(r - k);
+        }
+        if (n > 0) stamp_range(hi - k + 1, hi);
+        else stamp_range(lo, lo + k - 1);
     }
     void stamp_all() noexcept {
         // O(1): bump the screen-wide stamp; row_version() folds it in per read.
         all_stamp_ = ++epoch_seq_;
+        all_pending_ = true;
     }
 
     Extent size_{};
