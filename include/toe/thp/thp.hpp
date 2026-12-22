@@ -68,6 +68,7 @@ enum class Type : std::uint8_t {
     hello = 0x01, tabs = 0x02, open = 0x03, opened = 0x04, attach = 0x05, snapshot = 0x06,
     out = 0x07, in = 0x08, size = 0x09, sized = 0x0a, ack = 0x0b, checkpoint = 0x0c,
     detach = 0x0d, end = 0x0e, ended = 0x0f, meta = 0x10, layout = 0x11, claim = 0x12, handoff = 0x13,
+    ping = 0x14, pong = 0x15, took = 0x16, mode = 0x17,
     listen = 0x20, listening = 0x21, connect = 0x22, connected = 0x23, data = 0x24, credit = 0x25,
     shut = 0x26, ports = 0x27,
     error = 0x7e, bye = 0x7f,
@@ -85,7 +86,9 @@ using Env = std::vector<std::pair<std::string, std::string>>;
 
 /// One row of `tabs`.
 struct TabInfo {
-    enum class State : std::uint8_t { free = 0, shown = 1, ended = 2 };
+    /// restored: the host restarted (a reboot) and kept the tab's screen, not
+    /// its program; attaching it starts the program again, in its folder (§6.1)
+    enum class State : std::uint8_t { free = 0, shown = 1, ended = 2, restored = 3 };
     std::uint64_t id = 0;
     std::string title, cwd, program;
     std::uint16_t cols = 0, rows = 0;
@@ -259,6 +262,42 @@ struct Handoff {
     auto fields(this auto& s) { return std::tie(s.kind, s.from, s.at, s.ring, s.pid, s.handles); }
     friend bool operator==(const Handoff&, const Handoff&) = default;
 };
+/// §7.1: is the other side there? Answered with `pong`, same id, at once.
+/// Sent only to a peer that lists `ping` in caps.
+struct Ping {
+    static constexpr Type type = Type::ping;
+    std::uint64_t id = 0;
+    auto fields(this auto& s) { return std::tie(s.id); }
+    friend bool operator==(const Ping&, const Ping&) = default;
+};
+struct Pong {
+    static constexpr Type type = Type::pong;
+    std::uint64_t id = 0;
+    auto fields(this auto& s) { return std::tie(s.id); }
+    friend bool operator==(const Pong&, const Pong&) = default;
+};
+/// §5.2: the input the host has taken for this tab, counted from the tab's
+/// start. Sent on every attach before any `out`: a terminal that typed past
+/// it before its link dropped knows exactly which keys never arrived.
+struct Took {
+    static constexpr Type type = Type::took;
+    TabId tab{};
+    std::uint64_t upto = 0;
+    auto fields(this auto& s) { return std::tie(s.upto); }
+    friend bool operator==(const Took&, const Took&) = default;
+};
+/// §5.3: how the tab's tty treats keys now (the host reads its pty's modes).
+struct Mode {
+    static constexpr Type type = Type::mode;
+    static constexpr std::uint8_t kEcho = 1;     ///< the tty echoes what is typed
+    static constexpr std::uint8_t kLines = 2;    ///< the tty edits a line before the program reads it (canonical)
+    static constexpr std::uint8_t kSecret = 4;   ///< a line is read with echo off: a password, a passphrase
+    TabId tab{};
+    std::uint8_t flags = 0;
+    auto fields(this auto& s) { return std::tie(s.flags); }
+    friend bool operator==(const Mode&, const Mode&) = default;
+};
+
 // ── channels (§13): forwards, proxies, the agent ────────────────────────────────────────
 
 struct Listen {
@@ -344,10 +383,10 @@ struct Bye {
 
 /// Terminal -> host. Closed: a host handles exactly these.
 using Up = std::variant<Hello, Open, Attach, In, Size, Ack, Checkpoint, Detach, End, Layout, Claim,   //
-                        Listen, Connect, Connected, Data, Credit, Shut, Error, Bye>;
+                        Listen, Connect, Connected, Data, Credit, Shut, Ping, Pong, Error, Bye>;
 /// Host -> terminal. Closed: a terminal handles exactly these.
 using Down = std::variant<Hello, Tabs, Opened, Snapshot, Out, Sized, Ended, Meta, Layout, Handoff,   //
-                          Listening, Connect, Connected, Data, Credit, Shut, Ports, Error, Bye>;
+                          Listening, Connect, Connected, Data, Credit, Shut, Ports, Took, Mode, Ping, Pong, Error, Bye>;
 
 // ── concepts ────────────────────────────────────────────────────────────────
 

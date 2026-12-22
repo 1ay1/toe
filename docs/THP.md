@@ -1,6 +1,6 @@
 # The Tab Hosting Protocol (THP)
 
-Draft 1. Status: proposal. Reference code: `toe/thp/thp.hpp` (the messages
+Draft 2. Status: proposal. Reference code: `toe/thp/thp.hpp` (the messages
 and codec) and `toe/thp/inband.hpp` (the tty carrier), pure C++23 in toe.
 Reference implementations: `hand keep` (host)
 and hand (terminal).
@@ -27,6 +27,22 @@ THP separates the two jobs:
 
 A host needs **no VT emulator** to be conforming, so a minimal host is a few
 hundred lines. A terminal already has one.
+
+**What a tab survives.** Each row is a mechanism in this spec, not a
+promise:
+
+| what happens | what the user sees | how (§) |
+|---|---|---|
+| the terminal closes, crashes or updates | nothing: the tab is there next time, byte-exact | the host owns the pty; `attach(have)` resumes by offset (§6) |
+| the network drops, the laptop sleeps, the IP changes | the tab says *reconnecting*; then it continues with no redraw | offsets on both hops (§6, §11); a dead link is noticed in seconds (§7.1) |
+| keys typed as the link died | told exactly which never arrived; never typed late | `took` (§5.2) |
+| a slow link and a program that floods | the program never waits for the network; the screen jumps to now | skip-ahead with a snapshot (§7) |
+| the host's machine reboots | the tab comes back with its screen and history, a fresh shell in its folder | `restored` tabs (§6.1) |
+| the terminal's machine reboots | remote tabs come back *running*, resumed by offset | a relay keeps its places and offsets on disk (§11) |
+| the host itself is upgraded | nothing | in-place upgrade (§12.2) |
+| two terminals want one tab | one shows it; the other is told and can take it back | one size owner, `error` 5 (§8) |
+| a password prompt in a remote tab | the terminal knows input is secret | `mode` (§5.3) |
+| port forwards, the ssh agent | they keep working through drops | channels on the link, not on ssh (§13) |
 
 ## 1. Words
 
@@ -236,6 +252,10 @@ frame's `tab` is 0.
 | 0x11 | `layout` | ↔ | — | `who:str` `data:bytes` |
 | 0x12 | `claim` | T→H | ✓ | — |
 | 0x13 | `handoff` | H→T | ✓ | `kind:str` `from:u64` `at:u64` `ring:u64` `pid:u32` `handles:list<u64>` (§2.3) |
+| 0x14 | `ping` | ↔ | — | `id:u64` (§7.1) |
+| 0x15 | `pong` | ↔ | — | `id:u64`, the ping's |
+| 0x16 | `took` | H→T | ✓ | `upto:u64`: input taken for the tab since it started (§5.2) |
+| 0x17 | `mode` | H→T | ✓ | `flags:u8`: 1 echo, 2 lines (canonical), 4 secret (§5.3) |
 | 0x20 | `listen` | T→H | — | `lid:u32` `bind:str` |
 | 0x21 | `listening` | H→T | — | `lid:u32` `where:str` `error:str` |
 | 0x22 | `connect` | ↔ | — | `chan:u32` `lid:u32` `target:str` |
@@ -251,7 +271,7 @@ frame's `tab` is 0.
 TabInfo := id:u64 title:str cwd:str program:str cols:u16 rows:u16 state:u8 at:u64 place:str
 Port    := proto:u8 (0 tcp, 1 udp) port:u16 program:str
 (each travels as a `rec`: its length first)
-state   := 0 free | 1 shown elsewhere | 2 ended
+state   := 0 free | 1 shown elsewhere | 2 ended | 3 restored (§6.1)
 open.flags := bit 0 ephemeral: end the tab when the link that opened it closes, unless claimed
 ```
 
@@ -278,8 +298,13 @@ open.flags := bit 0 ephemeral: end the tab when the link that opened it closes, 
   - `instance=<token>`: names this run of the host. Tab ids and offsets
     mean something only within one instance, so a terminal that reconnects
     and finds a new instance knows the old tabs are gone (the machine
-    rebooted), rather than mistaking new tabs for old ones.
+    rebooted), rather than mistaking new tabs for old ones. The one
+    exception is a tab the new instance lists as `restored` (§6.1): it
+    keeps its id, and its offsets start again from its snapshot.
   - `relay`: the host relays other places (§11) and honours `open.place`.
+  - `ping`: the side answers `ping` (§7.1). Never send `ping` to a peer
+    that does not list it.
+  - `restore`: the host keeps tabs across its own restart (§6.1).
   - `x-<vendor>-<name>`: extensions.
 
 ### 5.1 A tab's life, as types
@@ -289,14 +314,17 @@ legal in each state. A frame that is not legal is dropped, and an `error`
 MAY be sent.
 
 ```
-            open/opened ─┐            ┌─ ended ──► Gone(code)
+  Restored ── attach ──┐      (the host starts the program again, §6.1)
+            open/opened ─┤            ┌─ ended ──► Gone(code)
                          ▼            │
   Listed ── attach ──► Shown(at) ─────┤
-     ▲                  │  out  in  size  sized  ack  checkpoint  meta
+     ▲                  │  out  in  size  sized  ack  checkpoint  meta  took  mode
      └──── detach ──────┘
                         └─ end ──► (host hangs up) ──► ended ──► Gone
 ```
 
+- `Restored`: listed with state 3. Its program is gone, its screen is not.
+  `end` discards it.
 - `Listed`: the tab is in `tabs`, and no `out` flows for it on this link.
 - `Shown(at)`: the host sends `snapshot(at)` (if needed), then `out` frames
   whose bytes continue from offset `at`, with no gap or overlap. This holds
@@ -306,6 +334,56 @@ MAY be sent.
 Closing a link, through `bye` or a crash, detaches every tab shown on it.
 **It never ends them.** The only things that end a tab are `end`, or the
 program exiting.
+
+A tab that ends while a link shows it is listed as ended (state 2) until
+that link has been sent `ended`. One that ends while nobody shows it MAY
+leave `tabs` at once; a host that tells its user such endings itself (a
+desktop notification) SHOULD.
+
+### 5.2 Keys that never arrived
+
+Output is counted by offsets, so a reconnect resumes it exactly. Input
+needs the same, the other way: when a link dies, the keys in flight on it
+are lost, and a terminal must not guess which.
+
+- The host counts the input bytes it **took** for each tab (queued for the
+  program, not merely received), from the tab's start. While a tab is
+  handed off (§2.3) the terminal writes the pty itself and the count
+  stands still.
+- On every `attach`, before any `snapshot` or `out`, the host sends
+  `took(upto)`. It MAY send it at other times too.
+- A terminal remembers the input it sent on a tab since the last `took`.
+  After a reattach, the bytes past the new `upto` never arrived.
+- It MUST NOT send them again if they were typed more than **1 s** before
+  the reattach: a late `rm` is worse than a lost one. It SHOULD tell the
+  user how much did not arrive. It MAY send younger ones again (a link that
+  came back at once).
+- Keys typed while no link is up are never queued; the same rule applies.
+
+### 5.3 Tty modes
+
+The host owns the pty, so it can read what the terminal cannot see from
+the byte stream: how the tty treats keys right now.
+
+`mode(flags)`, sent after `attach` and whenever the flags change:
+
+| bit | name | the pty's termios |
+|---|---|---|
+| 1 | echo | `ECHO` set: the tty echoes keys itself |
+| 2 | lines | `ICANON` set: the tty edits a line before the program reads it |
+| 4 | secret | `ICANON` set and `ECHO` clear: a password or passphrase is being read |
+
+What a terminal may do with it:
+
+- **secret**: show that typing is secret (a lock at the cursor), keep the
+  keys out of any input history or recorder, and warn before pasting a
+  multi-line clipboard into it.
+- **echo + lines**: local echo is safe to predict (mosh-style), because the
+  tty itself would echo the same characters; underline predictions until
+  the real echo arrives.
+- **neither**: a full-screen program reads keys one by one; never predict.
+
+A host that cannot read its pty's modes (ConPTY) never sends `mode`.
 
 ## 6. Offsets, resume, snapshots
 
@@ -344,6 +422,32 @@ work is not duplicated:
 since its last checkpoint passes ¼ of the host's `window`, when output has
 been idle for 2 s, and before `detach` or `bye`.
 
+### 6.1 Surviving the host's restart
+
+Programs die with their machine. Their screens need not. A host that lists
+`restore` keeps, on disk, what it needs to bring each live tab back: its
+newest snapshot and the output after it, its size, title and **current**
+folder (where the program is now, not where it started).
+
+- It writes that often enough to lose little to a power cut (hand: every
+  30 s while a tab prints, 2 s after a tab opens, ends or moves), and in
+  full when asked to stop (`SIGTERM`, a session ending, a shutdown).
+- A tab that ended, or that a terminal ended, is never brought back.
+- After the restart, under its new `instance`, the host lists each kept tab
+  with its old id and state `restored`.
+- **Attaching a restored tab revives it**: the host starts the default
+  shell in the tab's folder and serves a snapshot of the old screen, left
+  off the alternate screen, its modes reset, and ending in one line that
+  says the program was restarted. Offsets start from that snapshot. From
+  then on it is an ordinary tab.
+- `end` on a restored tab discards it.
+- A host MAY drop restored tabs nobody attached after some days.
+
+The file is the user's own: owner-only, in the user's state folder
+(`$XDG_STATE_HOME`, `%LOCALAPPDATA%`, `~/Library/Application Support`), not
+in a runtime folder a reboot clears. It holds what the screen held, so it
+is no more secret than scrollback, and no less.
+
 ## 7. Flow
 
 - A host MUST NOT have more than `window` bytes of `out` for a tab sent and
@@ -355,6 +459,21 @@ been idle for 2 s, and before `detach` or `bye`.
   - buffer it;
   - or **skip ahead** with a fresh snapshot, for slow links. A host SHOULD
     skip ahead rather than block a program because a network is slow.
+
+### 7.1 Liveness
+
+A reliable stream can stall without breaking: a suspended laptop, a NAT
+that forgot the flow, a hung process at the far end of a relay. TCP
+notices after minutes, ssh's keepalives notice only for their own hop.
+`ping` notices end to end, in seconds:
+
+- A side that lists `ping` answers each `ping` with `pong(id)` at once,
+  ahead of queued output if it can.
+- A side MAY ping a peer that lists `ping` when the link has been quiet
+  for a while (hand: 5 s). A link that brings nothing at all for 3 pings'
+  worth (hand: 15 s) is dead: close it and reconnect.
+- The time from `ping` to `pong` is the link's round trip; a terminal can
+  show it (*dev · 84 ms*) and use it to decide when to predict echo (§5.3).
 
 ## 8. Size
 
@@ -416,7 +535,20 @@ tabs to the hand window.
   cover its own copy; the upstream host covers its output itself (it has an
   emulator, or keeps output from 0). Screens do not cross the network twice.
 - Keys typed while the upstream link is down are dropped, not queued: a
-  late `rm` is worse than a lost one.
+  late `rm` is worse than a lost one. Keys lost in flight are counted by
+  the upstream's `took` (§5.2), which the relay checks on every reattach.
+- **A relay that restarts** (its machine rebooted) loses only its links,
+  never the upstream's programs. A relay that lists `restore` keeps, with
+  each relayed tab's screen, how it reached the place and the upstream's
+  `instance`, id and offset for the tab. After the restart it lists those
+  tabs as live (not `restored`: their programs still run), reaches the
+  places again, and reattaches with `have` set: the tabs continue where
+  they were, with no redraw if the upstream still holds the output.
+- **An upstream that restarted** (a new `instance`) has lost every tab the
+  relay showed, except those it lists `restored`. The relay ends the
+  others, and attaches each restored one afresh (no `have`); its snapshot
+  arrives as a resync, so downstream the tab simply goes on, with a fresh
+  shell below its old screen.
 
 ## 12. Conformance
 
@@ -426,12 +558,13 @@ tabs to the hand window.
 | **2. Resume** | keep output and honour `have` | remember offsets and reattach with `have` |
 | **3. Keep** | `checkpoint` in caps | send `checkpoint` |
 | **4. Arrange** | `layout` | send and restore `layout` |
+| **5. Survive** | `ping`, `took`, `restore` (§6.1) | `ping` and reconnect; check `took` after reattach (§5.2) |
 | **In-band** | §4.2 discovery | §4.2, plus consent, plus key |
 
 A minimal level 1+2+3 host has no emulator: it is ptys, a ring buffer per
-tab, and this framing.
+tab, and this framing. `mode` (§5.3) is optional at every level.
 
-`hand keep` (the reference host) meets levels 1–4. toe gives any host the
+`hand keep` (the reference host) meets levels 1–5. toe gives any host the
 hard parts: the codec (`toe/thp/thp.hpp`, fuzzed in `tests/thp_test.cpp`),
 and `vt` snapshots from a model (`toe/term/snapshot.hpp`, checked exact in
 `tests/paint_test.cpp`).
@@ -559,9 +692,31 @@ machines.
 - **mosh:** it predicts and syncs a single screen. It is great over bad
   networks, but it has no tabs and no scrollback, and it is not an
   interface between a host and a terminal. A THP host can skip ahead (§7)
-  in mosh's spirit.
+  in mosh's spirit, and `mode` (§5.3) tells a terminal exactly when
+  mosh-style prediction is safe, where mosh has to guess.
+- **Eternal Terminal:** it resumes one byte stream both ways after a drop,
+  like THP's offsets, but it is one shell per connection with its own
+  server and port, no tabs, no snapshots, and it re-sends keys however old
+  they are.
+- **tmux-resurrect, zellij's session resurrection:** they bring back
+  layouts, folders and commands after a reboot, and at most the visible
+  text. THP's `restored` tabs (§6.1) bring back the whole screen and
+  history as they were (colours, pictures, marks), and a relay brings
+  remote tabs back still running.
 - **Session restore in Windows Terminal or iTerm2:** it brings back text,
   not the running programs.
+
+| | tmux / zellij | mosh | ET | WezTerm mux | THP |
+|---|---|---|---|---|---|
+| one parser per byte (the terminal's own scrollback, selection) | no | no | yes | no | yes |
+| exact resume by offset, no redraw | no | screen only | yes | no | yes |
+| keys lost in flight are known, never typed late | no | n/a | re-sent | no | yes (§5.2) |
+| dead link noticed end to end | no | yes | yes | — | yes (§7.1) |
+| slow link never stalls the program | no | yes | no | no | yes (§7) |
+| screens survive a reboot | text, with a plugin | no | no | no | yes (§6.1) |
+| remote programs survive the client's reboot | yes (attach by hand) | no | no | yes | yes, by themselves (§11) |
+| forwards and agent survive a drop | no | no | no | no | yes (§13) |
+| open standard, any host and terminal | no | no | no | no | yes |
 
 ## Appendix A. Example: `ssh dev`, then dev's tabs open locally
 

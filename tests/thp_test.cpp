@@ -73,7 +73,8 @@ int main() {
               round_trips<Up>(Connected{.chan = ChanId{3}}) &&
               round_trips<Up>(Data{.chan = ChanId{2}, .data = {std::string("\0\1\2", 3)}}) &&
               round_trips<Up>(Credit{.chan = ChanId{2}, .bytes = 65536}) &&
-              round_trips<Up>(Shut{.chan = ChanId{2}, .how = Shut::How::writes});
+              round_trips<Up>(Shut{.chan = ChanId{2}, .how = Shut::How::writes}) &&
+              round_trips<Up>(Ping{.id = 1ull << 50}) && round_trips<Up>(Pong{.id = 9});
     ok(up, "thp: every terminal->host message round-trips");
     bool down = round_trips<Down>(Tabs{.list = {TabInfo{.id = 7, .title = "vim", .cwd = "/", .program = "vim", .cols = 80,
                                                         .rows = 24, .state = TabInfo::State::shown, .at = 5}}}) &&
@@ -87,7 +88,11 @@ int main() {
                 round_trips<Down>(Meta{.tab = t, .title = "t", .cwd = "c", .program = "p"}) &&
                 round_trips<Down>(Listening{.lid = ListenId{4}, .where = "/run/user/1000/hand/agent"}) &&
                 round_trips<Down>(Connect{.chan = ChanId{3}, .lid = ListenId{4}}) &&
-                round_trips<Down>(Ports{.tab = t, .list = {Port{.port = 3000, .program = "node"}}});
+                round_trips<Down>(Ports{.tab = t, .list = {Port{.port = 3000, .program = "node"}}}) &&
+                round_trips<Down>(Tabs{.list = {TabInfo{.id = 3, .cwd = "/src", .state = TabInfo::State::restored}}}) &&
+                round_trips<Down>(Took{.tab = t, .upto = 12345}) &&
+                round_trips<Down>(Mode{.tab = t, .flags = Mode::kLines | Mode::kSecret}) &&
+                round_trips<Down>(Ping{.id = 2}) && round_trips<Down>(Pong{.id = 1ull << 50});
     ok(down, "thp: every host->terminal message round-trips");
 
     // ── §3 evolution rules ────────────────────────────────────────────────
