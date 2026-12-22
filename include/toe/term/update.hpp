@@ -49,6 +49,13 @@ struct Config {
     // (zsh, bash). Off for a shell that leaves reflow to the terminal (fish
     // with fish_handle_reflow 0): then the prompt rewraps like any text.
     bool protect_prompt_on_resize = true;
+    // On a resize while an inline program redraws a live region in place
+    // (a spinner, a progress list, an agent's input box: it moves the cursor
+    // UP over its last frame and draws the next), crop that region's rows
+    // instead of rewrapping them. It repaints on SIGWINCH by moving up the
+    // rows IT drew; rewrapped, each of its full-width rows became two and
+    // every frame of a drag left the extra rows behind as stale copies.
+    bool crop_live_region_on_resize = true;
     // On a resize that leaves the screen room to spare (taller, or wider so
     // the lines need fewer rows), bring history rows DOWN into it, so the
     // screen stays full (kitty, foot). Off for a pty that repaints the whole
@@ -106,6 +113,19 @@ struct Model {
     // command zone to time command duration.
     enum class ShellZone : std::uint8_t { unknown, prompt, command, output };
     ShellZone shell_zone{ShellZone::unknown};
+
+    // The live region an inline program redraws in place (see
+    // Config::crop_live_region_on_resize), in screen lines (pushed_rows() +
+    // row: a line keeps its number as the screen scrolls). A run is one climb
+    // of the cursor: `top`, the highest line it reached; `from`, where it
+    // began; `low`, the lowest line reached since. A redraw is a climb to its
+    // first row (and maybe a second, after it, to park the cursor at an input
+    // caret: the region is the higher of the two). A program that went on
+    // more than a couple of lines below `from` is streaming new output, not
+    // redrawing: no region. top -1: none.
+    struct LiveRun { std::int64_t top = -1, from = -1, low = -1; };
+    struct LiveRegion { LiveRun last{}, prev{}; bool rising = false; };
+    LiveRegion live{};
 
     // Structured record of shell commands, folded from OSC 133/7 marks: each
     // block carries its prompt/input/output/end rows (absolute), exit code,

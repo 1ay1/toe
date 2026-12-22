@@ -165,6 +165,16 @@ void tail_of(std::string &out, const Model &m) {
     paint_cursor_state(out, s);
     if (!m.title.empty()) out += "\x1b]2;" + m.title + "\x1b\\";
     if (!m.working_dir.empty()) out += "\x1b]7;" + m.working_dir + "\x1b\\";   // where the shell is
+    // the region a program redraws in place (a resize crops it), last: the
+    // cursor moves above are restoring, not a program climbing
+    if (const auto &L = m.live; L.last.top >= 0) {
+        const std::int64_t cur = static_cast<std::int64_t>(s.pushed_rows()) + s.cursor().row.get();
+        out += "\x1b]toe;live;" + std::to_string(L.rising ? 1 : 0);
+        for (const auto *r : {&L.last, &L.prev})
+            if (r->top >= 0)
+                for (const std::int64_t v : {r->top, r->from, r->low}) out += ";" + std::to_string(v - cur);
+        out += "\x1b\\";
+    }
 }
 
 void put_tail(std::string &out, std::string_view tail) {

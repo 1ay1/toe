@@ -68,7 +68,10 @@ public:
     // rows behind (the "prompt duplicates / blank lines pile up on resize"
     // bug). The shell erases and repaints them at the new width anyway.
     // -1: no protection (no shell integration, or not at a prompt).
-    void resize(Extent size, std::int64_t keep_from);
+    // `to_end`: crop every live row from `keep_from` down, not just to the
+    // cursor -- an inline program's live region (term::resize) redraws all
+    // of its rows by count, the ones below its cursor too.
+    void resize(Extent size, std::int64_t keep_from, bool to_end = false);
     // Remove the live rows [abs_from, abs_to) -- only if every one is blank and
     // all are above the cursor -- pulling everything below up by that many (the
     // cursor with it). For a shell that redrew its prompt LOWER than it was (a
@@ -1348,7 +1351,7 @@ private:
 
     // Rewrap all content (history + live) from old_cols to the new width when a
     // resize changes the column count. Preserves logical lines + the cursor.
-    void reflow(Extent old_size, Extent new_size, std::int64_t keep_from = -1);
+    void reflow(Extent old_size, Extent new_size, std::int64_t keep_from = -1, bool to_end = false);
     std::vector<std::int64_t> reflow_map_{};   // old abs row -> new abs row, from the last resize
     std::int64_t resize_keep_from_ = -1;
 

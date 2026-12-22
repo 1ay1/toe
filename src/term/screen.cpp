@@ -218,7 +218,7 @@ void Screen::scroll_to_abs_row(std::int64_t abs_row, std::int32_t margin) {
 
 void Screen::resize(Extent size) { resize(size, -1); }
 
-void Screen::resize(Extent size, std::int64_t keep_from) {
+void Screen::resize(Extent size, std::int64_t keep_from, bool to_end) {
     size = fit_size(size);
     ring_.normalize();   // a region scroll's rotated rows back in ring order (rowring.hpp)
     if (size == size_) return;
@@ -236,7 +236,7 @@ void Screen::resize(Extent size, std::int64_t keep_from) {
 
     if (do_reflow) {
         const auto hist0 = static_cast<std::int64_t>(log_.rows()) + static_cast<std::int64_t>(ring_.scrollback());
-        reflow(old_size, size, keep_from);
+        reflow(old_size, size, keep_from, to_end);
         reflow_pictures(hist0);
     } else {
         // Alt screen: crop/pad in place, anchoring the top-of-viewport to the
@@ -294,7 +294,7 @@ void Screen::resize(Extent size, std::int64_t keep_from) {
 //
 // What a host observes is exactly what the grid reflow produced, its quirks
 // included: tests/reflow_oracle_test.cpp pins it bit for bit.
-void Screen::reflow(Extent old_size, Extent new_size, std::int64_t keep_from) {
+void Screen::reflow(Extent old_size, Extent new_size, std::int64_t keep_from, bool to_end) {
     ring_.normalize();   // it reads the arena as physical rows
     const std::int32_t ocols = old_size.cols, ncols = new_size.cols, nrows = new_size.rows;
     if (log_.width() != ocols) log_.set_width(ocols);
@@ -502,11 +502,13 @@ void Screen::reflow(Extent old_size, Extent new_size, std::int64_t keep_from) {
             if (!blank || wrapped_at(r)) { last_meaningful = r; break; }
         }
         const std::int32_t live_rows = last_meaningful + 1;
-        // The protected prompt: live rows [protect_row, cur_row] (see resize()).
+        // The protected prompt: live rows [protect_row, cur_row] (see resize());
+        // a live region: [protect_row, the last live row].
         const std::int32_t protect_row =
             (keep_from >= old_hist && keep_from - old_hist <= cur_row) ? static_cast<std::int32_t>(keep_from - old_hist) : -1;
+        const std::int32_t protect_end = to_end ? live_rows - 1 : cur_row;
         for (std::int32_t r = 0; r < live_rows; ++r) {
-            const bool crop = protect_row >= 0 && r >= protect_row && r <= cur_row;
+            const bool crop = protect_row >= 0 && r >= protect_row && r <= protect_end;
             if (crop && open.have) {
                 settle_spacer();
                 close_line(true, false);

@@ -18,6 +18,7 @@
 #include "toe/term/update.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <map>
 #include <random>
@@ -91,12 +92,20 @@ int main() {
         "\x1b[31m", "\x1b[0m", "\x1b[44m", "\xe4\xb8\xad", "e\xcc\x81", "\x1b]8;;http://x\x1b\\", "\x1b]8;;\x1b\\",
         "\x1b[?69h\x1b[2;9s", "\x1b[?69l", "\x1b[?6h", "\x1b[?6l", "\t", "\b", "\x1b[10C", "\x1b[3A",
         "\x1b[1;7r", "\x1b[;5r",  // top-anchored: its scrolls go to history, rows below stay put
+        "\x1b[4h", "\x1b[4l", "\x1b[3b", "\x1b[!p", "\x1b[?7l", "\x1b[?7h", "\x1b" "7", "\x1b" "8",
+        "\x1b#3", "\x1b#6", "\x1b#5", "\x1b[2;2;4;6$z", "\x1b[88;1;1;3;5$x", "\x1b[1;1;3;5;1;4;2;1$v",
+        "\x1b[2'}", "\x1b[2'~", "\x1b[2 @", "\x1b[2 A", "\x1b[2I", "\x1b[2Z", "\x1b[?2026h", "\x1b[?2026l",
+        "\x1b[?1047h", "\x1b[?1047l", "\x1b[?1048h", "\x1b[?1048l", "\xf0\x9f\x98\x80", "\x1b[1\"q", "\x1b[?1J",
+        "\x1b[?2K", "\x1b[9;1H", "\x1b[24;1H", "\x1b[2;24r", "\x1b[1;30r", "\x1b[d", "\x1b[5G", "\x1b[?5h", "\x1b[?5l",
+        "\x1b[1;2r\x1b[2;1H\n\n", "\x1b[3g", "\x1bH", "\x1b[?3h", "\x1b[?3l", "\x1b[?40h",
     };
-    for (unsigned seed = 1; seed <= 60; ++seed) {
+    const unsigned seeds = std::getenv("DAMAGE_SEEDS") ? static_cast<unsigned>(std::atoi(std::getenv("DAMAGE_SEEDS"))) : 60;
+    for (unsigned seed = 1; seed <= seeds; ++seed) {
         std::mt19937 rng{seed};
         term::Config cfg;
         cfg.scrollback_lines = 40;
-        term::Model m{cfg, Extent{24, 10}};
+        term::Model m{cfg, Extent{static_cast<std::int32_t>(8 + seed % 20), static_cast<std::int32_t>(3 + seed % 9)}};
+        if (seed % 3 == 0) m.screen.set_history_spill(true, 4, false);
         std::map<std::uint64_t, std::vector<term::Cell>> named;   // every token seen, and the cells it named
         for (int step = 0; step < 300; ++step) {
             const auto live0 = live_rows(m);
@@ -111,7 +120,14 @@ int main() {
             }
             (void)term::feed_output(m, s);
             if (step % 37 == 36) {   // a resize (reflow or not) now and then
-                m.screen.resize(Extent{8 + static_cast<std::int32_t>(rng() % 30), 3 + static_cast<std::int32_t>(rng() % 12)});
+                const Extent e{8 + static_cast<std::int32_t>(rng() % 30), 3 + static_cast<std::int32_t>(rng() % 12)};
+                if (rng() % 2) m.screen.resize(e);
+                else term::resize(m, e);
+            }
+            if (step % 23 == 22 && m.screen.history_rows() > 0) {   // scrolled back and returned
+                m.screen.scroll(1 + static_cast<std::int32_t>(rng() % 3));
+                if (rng() % 2) (void)term::feed_output(m, "x\r\n");
+                m.screen.scroll(-m.screen.scroll_offset());
             }
             check(m, live0, hist0, ver0, he0, m, "random stream", seed, step);
             if (m.screen.scroll_offset() == 0) {

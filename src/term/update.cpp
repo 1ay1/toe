@@ -10,8 +10,10 @@
 #include "toe/term/xcolor.hpp"
 
 #include <cctype>
+#include <charconv>
 #include <cstdio>
 #include <optional>
+#include <vector>
 
 namespace toe::term {
 
@@ -48,6 +50,41 @@ namespace {
 // scrolls into history.
 std::int64_t cursor_abs_row(const Model &m) {
     return static_cast<std::int64_t>(m.screen.history_rows()) + m.screen.cursor().row.get();
+}
+
+// The cursor's screen line: pushed_rows() + row, which holds still as the
+// screen scrolls (an absolute row stops counting once history is full).
+std::int64_t cursor_line(const Model &m) {
+    return static_cast<std::int64_t>(m.screen.pushed_rows()) + m.screen.cursor().row.get();
+}
+
+// How far below where its redraw began a program may go and still be
+// redrawing (a line or two of its own output above the region): past it, it
+// is streaming, and its rows are text to rewrap.
+constexpr std::int64_t kLiveSlack = 2;
+
+// Model::live after one action moved the cursor from screen line `before`.
+void note_motion(Model &m, std::int64_t before) {
+    auto &L = m.live;
+    if (m.screen.on_alt_screen()) { L = {}; return; }
+    const std::int64_t now = cursor_line(m);
+    if (now < before) {
+        if (L.rising) L.last.top = std::min(L.last.top, now);   // the same climb
+        else { L.prev = L.last; L.last = {now, before, before}; L.rising = true; }
+    } else if (now > before) {
+        L.rising = false;
+        if (L.last.top >= 0) L.last.low = std::max(L.last.low, now);
+    }
+}
+
+// The top line of the region a program is redrawing in place, or -1.
+std::int64_t live_top(const Model::LiveRegion &L) {
+    const auto redrawing = [](const Model::LiveRun &r) { return r.top >= 0 && r.low <= r.from + kLiveSlack; };
+    if (!redrawing(L.last)) return -1;
+    // a climb just before it, in the same frame (it began where that one's
+    // drawing ended): the frame's top, the last climb an input caret's
+    const bool pair = redrawing(L.prev) && L.last.from >= L.prev.low - kLiveSlack && L.last.from <= L.prev.low + kLiveSlack;
+    return pair ? std::min(L.last.top, L.prev.top) : L.last.top;
 }
 
 
@@ -467,6 +504,28 @@ void handle_osc(Model &m, std::string_view d, Cmds &out, std::int64_t now_ms, bo
     } else if (d.starts_with("toe;picture;")) {
         // ...and a picture's placements, its pixels sent just before (restore.hpp)
         (void)apply_picture(m, d.substr(12));
+    } else if (d.starts_with("toe;live;")) {
+        // ...and the region its program redraws in place (pack.cpp): lines
+        // relative to the cursor's
+        std::vector<std::int64_t> v;
+        for (std::string_view rest = d.substr(9); !rest.empty();) {
+            const auto semi = rest.find(';');
+            const std::string_view f = rest.substr(0, semi);
+            std::int64_t x = 0;
+            const auto [p, ec] = std::from_chars(f.data(), f.data() + f.size(), x);
+            if (ec != std::errc{} || p != f.data() + f.size()) { v.clear(); break; }
+            v.push_back(x);
+            if (semi == std::string_view::npos) break;
+            rest = rest.substr(semi + 1);
+        }
+        if (!m.screen.on_alt_screen() && (v.size() == 4 || v.size() == 7)) {
+            const std::int64_t cur = cursor_line(m);
+            Model::LiveRegion L;
+            L.rising = v[0] != 0;
+            L.last = {cur + v[1], cur + v[2], cur + v[3]};
+            if (v.size() == 7) L.prev = {cur + v[4], cur + v[5], cur + v[6]};
+            m.live = L;
+        }
     } else if (d == "133;A" || d.starts_with("133;A;")) {
         // FTCS_PROMPT: a new prompt begins — open a fresh command block, tagged
         // with the cwd known so far.
@@ -482,6 +541,7 @@ void handle_osc(Model &m, std::string_view d, Cmds &out, std::int64_t now_ms, bo
         }
         m.commands.mark_prompt(cursor_abs_row(m), m.working_dir);
         m.shell_zone = Model::ShellZone::prompt;
+        m.live = {};   // a command boundary: no program's region spans it
     } else if (d == "133;B" || d.starts_with("133;B;")) {
         // FTCS_COMMAND_START: the typed command begins here (after the prompt).
         m.commands.mark_command(cursor_abs_row(m), m.screen.cursor().col.get());
@@ -490,6 +550,7 @@ void handle_osc(Model &m, std::string_view d, Cmds &out, std::int64_t now_ms, bo
         // FTCS_COMMAND_EXECUTED: output starts (Enter pressed).
         m.commands.mark_output(cursor_abs_row(m), now_ms);
         m.shell_zone = Model::ShellZone::output;
+        m.live = {};
     } else if (d == "133;D" || d.starts_with("133;D;")) {
         // FTCS_COMMAND_FINISHED: parse the optional exit code from 133;D;<code>.
         std::optional<int> code{};
@@ -600,9 +661,9 @@ Cmds feed_output(Model &m, std::string_view bytes, std::int64_t now_ms) {
         Model &m;
         Cmds &out;
         std::int64_t now_ms;
-        void print_run(std::string_view s) { m.screen.apply_print_run(s, out); }
-        void print_text(std::span<const char32_t> t) { m.screen.apply_print_text(t, out); }
-        void control(std::uint8_t b) { m.screen.apply_control(b, out); }
+        void print_run(std::string_view s) { const auto b = cursor_line(m); m.screen.apply_print_run(s, out); note_motion(m, b); }
+        void print_text(std::span<const char32_t> t) { const auto b = cursor_line(m); m.screen.apply_print_text(t, out); note_motion(m, b); }
+        void control(std::uint8_t b) { const auto at = cursor_line(m); m.screen.apply_control(b, out); note_motion(m, at); }
         void operator()(const vt::Action &a) {
             if (const auto *osc = std::get_if<vt::OscDispatch>(&a)) {
                 handle_osc(m, osc->data, out, now_ms, osc->bel);
@@ -612,7 +673,16 @@ Cmds feed_output(Model &m, std::string_view bytes, std::int64_t now_ms) {
                 // DEC 2034 control/query consumed — don't hand it to the Screen.
                 m.screen.note_control();
             } else {
+                const auto b = cursor_line(m);
                 m.screen.apply(a, out); // Screen emits its own effects (replies, bell)
+                note_motion(m, b);
+                // a cleared screen (ED 2/3, RIS): nothing left to redraw in
+                // place -- `clear` climbs home first, and what follows is text
+                if (const auto *c = std::get_if<vt::CsiDispatch>(&a);
+                    c && c->final == 'J' && !c->private_marker && c->intermediates.empty() && !c->params.empty() && (c->params[0] == 2 || c->params[0] == 3))
+                    m.live = {};
+                else if (const auto *e = std::get_if<vt::EscDispatch>(&a); e && e->final == 'c' && e->intermediates.empty())
+                    m.live = {};
                 // A size the program asked for takes effect before the next
                 // byte, as in a real terminal: "resize; report size" in one
                 // write must report the new size.
@@ -668,9 +738,35 @@ void resize(Model &m, Extent size) {
         const std::int64_t cur = s.viewport_to_abs(s.cursor().row.get()) + s.scroll_offset();
         if (b.prompt_row >= 0 && b.prompt_row <= cur && cur - b.prompt_row < s.size().rows) keep_from = b.prompt_row;
     }
-    s.resize(size, keep_from);
+    // Not at a prompt, an inline program redrawing a region in place: crop it,
+    // its every row, down to the last (Config::crop_live_region_on_resize).
+    bool to_end = false;
+    const std::int64_t pushed0 = static_cast<std::int64_t>(s.pushed_rows());
+    auto &L = m.live;
+    if (const std::int64_t top = live_top(L); keep_from < 0 && m.cfg.crop_live_region_on_resize && !s.on_alt_screen() && top >= 0) {
+        const std::int64_t top_row = top - pushed0;   // on the screen, at or above the cursor
+        if (top_row >= 0 && top_row <= s.cursor().row.get()) {
+            keep_from = static_cast<std::int64_t>(s.history_rows()) + top_row;
+            to_end = true;
+        }
+    }
+    // every line the runs name, through the rewrap (a line it dropped: none)
+    const std::int64_t hist0 = static_cast<std::int64_t>(s.history_rows());
+    s.resize(size, keep_from, to_end);
     // Command blocks store absolute rows: carry them through the rewrap.
     m.commands.remap([&](std::int64_t r) { return s.remap_abs_after_resize(r); });
+    // ...and the live region's lines
+    const std::int64_t hist1 = static_cast<std::int64_t>(s.history_rows()), pushed1 = static_cast<std::int64_t>(s.pushed_rows());
+    const auto move = [&](std::int64_t &line) {
+        if (line < 0) return true;
+        const std::int64_t abs0 = hist0 + (line - pushed0);
+        const std::int64_t at = abs0 >= 0 ? s.remap_abs_after_resize(abs0) : -1;
+        if (at < 0) return false;
+        line = pushed1 + (at - hist1);
+        return true;
+    };
+    for (auto *r : {&L.last, &L.prev})
+        if (!(move(r->top) && move(r->from) && move(r->low))) *r = {};
 }
 
 } // namespace toe::term

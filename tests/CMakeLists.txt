@@ -137,6 +137,12 @@ add_executable(resize_test resize_test.cpp)
 target_link_libraries(resize_test PRIVATE toe::toe)
 add_test(NAME resize COMMAND resize_test)
 
+# An inline program's live region is cropped, not rewrapped, by a resize:
+# its redraw lands, a drag leaves no stale rows; streamed text still rewraps.
+add_executable(live_region_test live_region_test.cpp)
+target_link_libraries(live_region_test PRIVATE toe::toe)
+add_test(NAME live_region COMMAND live_region_test)
+
 # A resize is a pure function: thousands of random screens x random resizes,
 # every observable bit folded into one digest checked against a golden from
 # the reference reflow. Speed work on reflow must leave it unchanged.
