@@ -261,8 +261,9 @@ int main() {
     // ── hostile input (a host's codec faces any local process) ───────────────────
     {
         // a list whose count promises far more than the frame holds is damage
-        // (no allocation); one of a million EMPTY strings is honest, and must
-        // not reserve a million full-size objects up front
+        // (no allocation); so is one of a million EMPTY strings, though the frame
+        // holds it: no list in THP is that long, and it would build a million
+        // objects. The longest list allowed decodes, reserving only as it arrives
         std::string body;
         wire::put(body, std::uint16_t{1});
         wire::put(body, std::string{"x"});
@@ -276,20 +277,23 @@ int main() {
         const auto m = d.next();
         ok(m && std::get<Hello>(*m).caps.empty() && !d.bad(), "fuzz: a list count past the frame reads as damage, not an allocation");
 
-        body.clear();
-        wire::put(body, std::uint16_t{1});
-        wire::put(body, std::string{});
-        wire::put(body, std::string{});
-        constexpr std::uint32_t kMany = 1u << 20;
-        wire::put(body, kMany);
-        body.append(std::size_t{kMany} * 4, '\0');   // a million empty strings
-        f.clear();
-        wire::header(f, Type::hello, 0, body.size());
-        f += body;
-        Decoder<Up> e;
-        e.feed(f);
-        const auto h = e.next();
-        ok(h && std::get<Hello>(*h).caps.size() == kMany, "fuzz: a million empty caps decode (and reserve only as they arrive)");
+        const auto many = [&](std::uint32_t count) {
+            std::string b;
+            wire::put(b, std::uint16_t{1});
+            wire::put(b, std::string{});
+            wire::put(b, std::string{});
+            wire::put(b, count);
+            b.append(std::size_t{count} * 4, '\0');   // that many empty strings
+            std::string fr;
+            wire::header(fr, Type::hello, 0, b.size());
+            fr += b;
+            Decoder<Up> e;
+            e.feed(fr);
+            const auto h = e.next();
+            return h && !e.bad() ? std::optional<std::size_t>{std::get<Hello>(*h).caps.size()} : std::nullopt;
+        };
+        ok(many(1u << 20) == std::size_t{0}, "fuzz: a list of a million elements is damage (kMaxList), though its frame holds it");
+        ok(many(kMaxList) == std::size_t{kMaxList} && many(kMaxList + 1) == std::size_t{0}, "fuzz: ...the longest list allowed decodes; one more does not");
     }
     {
         // Random and mutated streams into both directions' decoders, in random

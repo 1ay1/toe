@@ -159,7 +159,7 @@ frame := len:u32  type:u8  tab:u64  body:byte[len - 9]
 |---|---|
 | `u8 u16 u32 u64 i32` | fixed width, little-endian |
 | `str` | `n:u32` then `n` bytes of UTF-8 |
-| `list<T>` | `n:u32` then `n` × `T` |
+| `list<T>` | `n:u32` then `n` × `T`. A receiver MUST treat `n` above what the body can hold as damage (the list reads empty), and MAY do so above 65536: no list here is long |
 | `pair` | `str str` |
 | `rec` | `n:u32` then a record's fields in `n` bytes (`TabInfo`, `Port`, wherever they appear) |
 | `bytes` | the rest of the body. Only ever the last field. |
@@ -592,6 +592,15 @@ but a host that breaks one can lose every tab it holds:
   period. Every program the host started is reaped.
 - **Never trust shared memory for a bound** (§2.3 rings). Keep each ring's
   capacity in the process.
+- **A relay trusts the host it reaches no more than a host trusts a
+  terminal** (§11). That host is another machine's program: an older
+  version, a broken one, or not a host at all. Cut and strip the names it
+  sends (titles, folders, programs) before listing them. Cap the tabs it
+  may have relayed. Take a snapshot only for a tab that is attached, and
+  bound what waits for a tab. Give its `hello`, its `opened` and every
+  other answer a deadline, and tell whoever waits when it passes. Drop it
+  when it stops reading what it is sent. Drop an answer to a question
+  that was never asked.
 
 ### 12.2 Upgrading a host in place
 

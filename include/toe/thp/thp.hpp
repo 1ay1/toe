@@ -55,6 +55,7 @@ namespace toe::thp {
 inline constexpr std::uint16_t kVersion = 1;
 inline constexpr std::size_t kHeader = 4 + 1 + 8;           ///< len:u32 type:u8 tab:u64
 inline constexpr std::uint32_t kMaxFrame = 64u << 20;       ///< what this side accepts (caps `max=`)
+inline constexpr std::uint32_t kMaxList = 1u << 16;         ///< elements in any list of a message: more is damage
 inline constexpr std::uint64_t kNothing = ~std::uint64_t{0}; ///< attach.have: "I hold nothing"
 
 /// A tab's id: per host (per link, through a relay). Never a bare integer.
@@ -505,8 +506,11 @@ class Reader {
         // every element costs at least a byte: a count past what is left is
         // damage, not an allocation to make -- and the reservation is capped
         // too, or a frame of N one-byte elements would reserve N full-size
-        // objects (a 64 MiB frame of empty strings: 2 GiB)
-        if (!ok_ || n > left()) { if (n > left()) fail(); return; }
+        // objects (a 64 MiB frame of empty strings: 2 GiB). The count itself
+        // is capped as well: no list in THP is long (tabs, caps, an argv, an
+        // environment), and a frame of millions of one-byte elements would
+        // still build millions of objects one push at a time.
+        if (!ok_ || n > left() || n > kMaxList) { if (n > left() || n > kMaxList) fail(); return; }
         v.reserve(std::min<std::size_t>(n, 1024));
         for (std::uint32_t i = 0; i < n && ok_; ++i) {
             T x{};
