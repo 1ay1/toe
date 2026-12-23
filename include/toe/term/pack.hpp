@@ -53,6 +53,11 @@ inline constexpr std::string_view kPackMagic{"\0TOEpk1", 7};
 /// Does `s` start like a pack (rather than terminal bytes)?
 [[nodiscard]] inline bool is_packed(std::string_view s) noexcept { return s.starts_with(kPackMagic); }
 
+/// The grid a pack was made at, read from its head alone ({0, 0}: not a
+/// pack). unpack() sizes the model to it while it loads: a host that takes a
+/// pack from a peer it does not trust checks this first.
+[[nodiscard]] Extent pack_size(std::string_view packed) noexcept;
+
 /// The whole model: every history row, the grid, the tail. On the alternate
 /// screen, the screen under it (with its history) as it'll be when the
 /// program leaves, then the program's own screen.

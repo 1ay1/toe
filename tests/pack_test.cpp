@@ -220,6 +220,10 @@ void test_damage() {
     }
     term::Model c = model(30, 5);
     check(!term::unpack(c, "\x1b[31mterminal bytes"), "terminal bytes aren't a pack");
+    // its grid, from its head alone (what a host checks before it sizes anything to it)
+    check(term::pack_size(p) == toe::Extent{30, 5}, "pack_size reads the grid a pack was made at");
+    check(term::pack_size("\x1b[31mterminal bytes") == toe::Extent{} && term::pack_size(std::string_view(p).substr(0, term::kPackMagic.size())) == toe::Extent{},
+          "...and none from what is no pack, or one cut before its size");
     std::string bad = p;
     bad[term::kPackMagic.size()] = static_cast<char>(0x7f);
     term::Model d = model(30, 5);

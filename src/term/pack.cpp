@@ -484,6 +484,14 @@ void PackAccess::settle(Screen &s, std::uint64_t pushed) {
         s.touch();
 }
 
+Extent pack_size(std::string_view packed) noexcept {
+    if (!is_packed(packed)) return {};
+    Reader rd(packed.substr(kPackMagic.size()));
+    const std::uint64_t cols = rd.varint(), rows = rd.varint();
+    if (!rd.ok || cols == 0 || rows == 0 || cols > 4096 || rows > 4096) return {};
+    return Extent{static_cast<std::int32_t>(cols), static_cast<std::int32_t>(rows)};
+}
+
 bool unpack(Model &m, std::string_view packed, bool state) {
     if (!is_packed(packed)) return false;
     Reader rd(packed.substr(kPackMagic.size()));
