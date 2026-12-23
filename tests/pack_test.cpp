@@ -224,6 +224,22 @@ void test_damage() {
     check(term::pack_size(p) == toe::Extent{30, 5}, "pack_size reads the grid a pack was made at");
     check(term::pack_size("\x1b[31mterminal bytes") == toe::Extent{} && term::pack_size(std::string_view(p).substr(0, term::kPackMagic.size())) == toe::Extent{},
           "...and none from what is no pack, or one cut before its size");
+    {   // a history count no pack of this size could hold (2^40 rows): refused, nothing reserved for it
+        std::string lie{term::kPackMagic};
+        lie += static_cast<char>(30);
+        lie += static_cast<char>(5);
+        for (int i = 0; i < 5; ++i) lie += static_cast<char>(0x80);   // LEB128 of 1 << 40
+        lie += static_cast<char>(0x20);
+        lie += p.substr(term::kPackMagic.size() + 3);
+        term::Model e = model(30, 5);
+        bool threw = false, took = true;
+        try {
+            took = term::unpack(e, lie);
+        } catch (...) {
+            threw = true;
+        }
+        check(!threw && !took && e.screen.size().cols == 30, "a history count past what the pack holds is refused (no reservation, no throw)");
+    }
     std::string bad = p;
     bad[term::kPackMagic.size()] = static_cast<char>(0x7f);
     term::Model d = model(30, 5);

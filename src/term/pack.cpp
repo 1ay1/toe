@@ -497,6 +497,9 @@ bool unpack(Model &m, std::string_view packed, bool state) {
     Reader rd(packed.substr(kPackMagic.size()));
     const std::uint64_t cols = rd.varint(), rows = rd.varint(), nhist = rd.varint();
     if (!rd.ok || cols == 0 || rows == 0 || cols > 4096 || rows > 4096) return false;
+    // every history row costs at least its head byte: a count past what is left is damage,
+    // not a reservation to make (load reserves a line per row up front)
+    if (nhist > static_cast<std::uint64_t>(rd.e - rd.p)) return false;
     if (m.screen.on_alt_screen()) (void)feed_output(m, "\x1b[?1049l");
     const Extent was = m.screen.size();
     const Extent at{static_cast<std::int32_t>(cols), static_cast<std::int32_t>(rows)};
