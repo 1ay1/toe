@@ -83,7 +83,7 @@ int main() {
                                           .handles = {0x1a4, 0x1a8, 0x1b0, 0x1c0}}) &&
                 round_trips<Down>(Snapshot{.tab = t, .at = 1, .format = "vt", .cols = 80, .rows = 24, .data = {"x"}}) &&
                 round_trips<Down>(Out{.tab = t, .data = {"hello\r\n"}}) &&
-                round_trips<Down>(Sized{.tab = t, .cols = 80, .rows = 24, .yours = 1}) &&
+                round_trips<Down>(Sized{.tab = t, .cols = 80, .rows = 24}) &&
                 round_trips<Down>(Ended{.tab = t, .code = -1}) &&
                 round_trips<Down>(Meta{.tab = t, .title = "t", .cwd = "c", .program = "p"}) &&
                 round_trips<Down>(Listening{.lid = ListenId{4}, .where = "/run/user/1000/hand/agent"}) &&

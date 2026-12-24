@@ -170,6 +170,14 @@ suite; `-DTOE_INSTALL=ON` to emit `find_package` support.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — the design and the reasons
 - **[docs/CONFORMANCE.md](docs/CONFORMANCE.md)** — what's implemented, how it
   was verified, and what it deliberately doesn't do
+- **[docs/THP.md](docs/THP.md)** — the Tab Hosting Protocol: the program that
+  keeps terminal programs alive hands them to the terminal that shows them,
+  as its own tabs. A proposal for any host and any terminal, with what it
+  takes to check a claim to speak it: test vectors for a codec in any
+  language ([docs/thp-vectors.json](docs/thp-vectors.json), and a Python
+  codec that passes them, `tools/thp_vectors.py`), a checker for hosts
+  (`thp-check -- <command>`), and a whole host with no emulator in one file
+  (`thp-host`, `tools/thp_host.cpp`)
 
 ## License
 

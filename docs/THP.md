@@ -1,9 +1,15 @@
 # The Tab Hosting Protocol (THP)
 
-Draft 2. Status: proposal. Reference code: `toe/thp/thp.hpp` (the messages
-and codec) and `toe/thp/inband.hpp` (the tty carrier), pure C++23 in toe.
-Reference implementations: `hand keep` (host)
-and hand (terminal).
+Draft 3 · protocol version 2 · a proposal, open for review. MIT.
+
+- Reference code, C++23 with no dependencies: `toe/thp/thp.hpp` (the
+  messages and their codec) and `toe/thp/inband.hpp` (the tty carrier).
+- Test vectors for a codec in any language: `docs/thp-vectors.json`
+  (Appendix B).
+- A checker for a host, and a host small enough to read in one sitting:
+  `thp-check` and `thp-host` (§12.3).
+- What ships today and what is only written down: §15. What changed since
+  draft 2: Appendix E.
 
 THP lets the program that **keeps** terminal programs alive hand them to the
 terminal that **shows** them. The terminal then shows them as its own tabs,
@@ -20,13 +26,34 @@ THP separates the two jobs:
    HOST                                       TERMINAL
    keeps programs alive                       shows them
    (owns ptys, survives disconnects)          (emulates VT, draws, takes input)
-   tmux · zellij · zero · hand keep ·         hand · kitty · WezTerm · Ghostty ·
-   any server you ssh into                    iTerm2 · Windows Terminal
+   a daemon on your machine or on one you     any terminal emulator
+   ssh into, a multiplexer's server
               └──────────── THP ─────────────┘
 ```
 
 A host needs **no VT emulator** to be conforming, so a minimal host is a few
 hundred lines. A terminal already has one.
+
+**If you make a terminal.** A THP tab is a tab of yours whose pty is
+somewhere else. Your emulator, renderer, scrollback, selection, search,
+images and key encoding do not change, and nothing sits between them and
+the program: no second emulator, no passthrough, no `TERM=screen`. Every
+feature you ship works in a session that outlives your window, on this
+machine or another, the day you ship it.
+
+| what a tab does with a pty | what it does with THP |
+|---|---|
+| read output | `out`, after one `snapshot` when it attaches |
+| write keys, pastes, mouse reports | `in` |
+| set the window size | `size` |
+| see the program exit | `ended` |
+| start a program | `open` |
+| *(nothing: a pty dies with its terminal)* | `attach` by offset: the program was never yours to lose |
+
+That is levels 1 and 2 of §12: a dozen message types behind a 13-byte
+frame header, and no change to how a tab is drawn. Appendix D walks
+through it. Everything past that (surviving reboots, forwards, relays) is
+optional and asked for by name.
 
 **What a tab survives.** Each row is a mechanism in this spec, not a
 promise:
@@ -40,22 +67,31 @@ promise:
 | the host's machine reboots | the tab comes back with its screen and history, a fresh shell in its folder | `restored` tabs (§6.1) |
 | the terminal's machine reboots | remote tabs come back *running*, resumed by offset | a relay keeps its places and offsets on disk (§11) |
 | the host itself is upgraded | nothing | in-place upgrade (§12.2) |
-| two terminals want one tab | one shows it; the other is told and can take it back | one size owner, `error` 5 (§8) |
+| two terminals want one tab | one shows it; the other is told and can take it back | one terminal per tab, `error` 5 (§8) |
+| a tab moves to a window of another size | its screen arrives made for that size, never bytes drawn for another | output is drawn for a size (§8) |
 | a password prompt in a remote tab | the terminal knows input is secret | `mode` (§5.3) |
 | port forwards, the ssh agent | they keep working through drops | channels on the link, not on ssh (§13) |
 
 ## 1. Words
 
+MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are meant as in RFC 2119.
+Section numbers are stable from draft to draft: code cites them.
+
 - **Host**: holds programs on ptys and outlives any terminal.
 - **Terminal**: shows tabs and sends input.
+- **Link**: one THP stream between a terminal and a host. A terminal may
+  hold several links to one host (one per window, say); a host treats each
+  as a terminal of its own.
 - **Tab**: one program on one pty. A host names its tabs with `u64` ids. A
   terminal may arrange several tabs as splits of one visual tab; that is
   presentation, not protocol (§9).
+- **Shown**: a tab is shown on the one link that attached it last (§8).
 - **Offset**: the number of output bytes a tab has produced since it
   started. Every output byte has exactly one offset, and offsets never go
   back.
 - **Snapshot**: bytes that rebuild a tab's screen as it was at an offset
-  (§6).
+  (§6), for a screen of one size (§8).
+- **Place**: a machine, as the host that reaches it names it (§11).
 
 ## 2. Transports
 
@@ -66,7 +102,7 @@ THP is one framed message stream. It runs over either of two transports.
 Any reliable, ordered, private byte stream: a unix socket, a named pipe, the
 stdio of `ssh dev some-host-command`. Frames are sent as binary (§3).
 
-A host SHOULD offer a stdio entry point, for example `hand keep --stdio`,
+A host SHOULD offer a stdio entry point, for example `thp-host --stdio`,
 so a terminal can reach it with `ssh <dest> <command>`.
 
 ### 2.2 In-band
@@ -99,6 +135,27 @@ capped by skip-ahead (§7), and a terminal SHOULD move to a direct
 transport, which is binary, as soon as it can open one (§4.3). In-band is
 meant as the bootstrap, and as the fallback where no second connection is
 possible (`docker exec`, serial lines, one-time-password jump hosts).
+
+**A tty is shared ground**, so an in-band link has three rules a socket
+does not need:
+
+- **The host owns its tty while the link is up.** Before it asks (§4.2) it
+  turns off the tty's echo and line editing (raw mode), or the terminal's
+  answer is echoed onto the screen and handed to a shell. It puts the tty
+  back when the link ends.
+- **The terminal's right to send lapses.** If the host dies, its tty goes
+  back to a shell, and a frame sent then is typed at a prompt. So a host
+  on an in-band link sends something at least every **2 s** (a `ping`
+  when it has nothing else), and a terminal MUST NOT send any frame on an
+  in-band link that has brought it nothing for **5 s**: the link is over,
+  its key is void, and the tab is an ordinary tab again. A host that ends
+  the link on purpose sends `bye` first, and then reads and drops input
+  for a moment before it gives the tty back.
+- **Something may sit in between.** A multiplexer between the host and the
+  terminal swallows APC strings unless told to pass them on, and answers
+  DA1 itself: the host sees DA1's answer first and stays an ordinary
+  program. That is the right outcome. Nothing here asks a multiplexer to
+  change.
 
 ### 2.3 Handoff (same machine)
 
@@ -158,7 +215,7 @@ frame := len:u32  type:u8  tab:u64  body:byte[len - 9]
 | type | encoding |
 |---|---|
 | `u8 u16 u32 u64 i32` | fixed width, little-endian |
-| `str` | `n:u32` then `n` bytes of UTF-8 |
+| `str` | `n:u32` then `n` bytes of UTF-8. A receiver shows what is not UTF-8 as U+FFFD, and never as control characters |
 | `list<T>` | `n:u32` then `n` × `T`. A receiver MUST treat `n` above what the body can hold as damage (the list reads empty), and MAY do so above 65536: no list here is long |
 | `pair` | `str str` |
 | `rec` | `n:u32` then a record's fields in `n` bytes (`TabInfo`, `Port`, wherever they appear) |
@@ -171,19 +228,30 @@ frame := len:u32  type:u8  tab:u64  body:byte[len - 9]
    missing trailing field as its zero value: 0, `""`, or an empty list.
 3. A receiver ignores trailing bytes it does not understand.
 4. Types `0x01–0x7f` belong to this spec. Types `0x80–0xff` are extensions,
-   used only after both sides list that extension's name in `caps`.
+   used only after both sides list that extension's name in `caps`:
+   `0x80–0xbf` are registered here, one meaning each, so two extensions
+   never read each other's frames (Appendix C lists them and says how to
+   add one); `0xc0–0xff` are anyone's, for experiments between consenting
+   builds.
 
 Rules 2 and 3 hold for a record too, inside its own `n` bytes: a record
 may gain fields like a body may, even as an element of a list.
 
-A peer never refuses another peer for being newer. It only refuses one that
-is older than a version it truly needs, and says so in an `error`.
+A peer never refuses another peer for being newer (§4.4).
 
 ## 4. Starting a link
 
 ### 4.1 Direct
 
-Each side's first frame is `hello`. Nothing else may come first.
+Each side's first frame is `hello`. Nothing else may come first. **The
+terminal speaks first**, as soon as the transport is up; a host MAY wait
+for the terminal's `hello` before it sends its own, so it never writes to
+something that is not a terminal. A side that has heard no `hello` after
+a few seconds (5 s is usual) closes the link: whatever is there does not
+speak THP.
+
+After its `hello` a host sends `tabs`, and sends it again, whole, whenever
+the list or anything in it changes. A terminal never asks for the list.
 
 ### 4.2 In-band discovery
 
@@ -202,10 +270,14 @@ Each side's first frame is `hello`. Nothing else may come first.
    ```
 
    `<key>` is at least 128 random bits as base64url, issued fresh for each
-   question and valid only on that tab.
+   question and valid only on that tab. The `1` in the question and in
+   the answer is the carrier's own revision (this section and §2.2), not
+   the protocol's version: that is said in `hello`.
 
    If the host sees the DA1 reply first, the terminal does not support THP.
-   The host then stays an ordinary program, or a classic multiplexer.
+   The host then stays an ordinary program, or a classic multiplexer. A
+   host waits for one of the two for as long as it would wait for DA1
+   alone (1 s is usual), and takes silence as *no*.
 
 3. The host sends `hello` (in-band). The terminal now treats `thp;` frames
    on that tab as the link.
@@ -220,10 +292,25 @@ Each side's first frame is `hello`. Nothing else may come first.
 ### 4.3 Moving to direct
 
 A host's `hello` MAY carry `direct=<command>` in caps, for example
-`direct=hand keep --stdio`. A terminal that knows how it reached the host
+`direct=thp-host --stdio`. A terminal that knows how it reached the host
 (it ran `ssh dev` itself) MAY open `ssh dev <command>`, attach the same
 tabs there with `have` set (§6), and send `bye` on the in-band link. Users
 see nothing happen.
+
+### 4.4 Versions
+
+`hello.version` says which revision of this document a side follows.
+
+| version | document | what a peer may rely on |
+|---|---|---|
+| 1 | draft 2 | the frames of §5 |
+| 2 | draft 3, this one | also: one link shows a tab at a time (§8); a host never sends a terminal output drawn for another size than the one it said (§8); `error` codes mean what §5.4 says |
+
+Everything else is asked for by name, in `caps`. A side MUST NOT refuse a
+peer for saying a higher version, and SHOULD work with a lower one: what
+version 1 does not promise, a version 2 terminal does for itself (§8). A
+side that cannot do what was asked for a peer that old says so with
+`error` 7.
 
 ## 5. Messages
 
@@ -238,11 +325,11 @@ frame's `tab` is 0.
 | 0x03 | `open` | T→H | — | `req:u32` `cols:u16` `rows:u16` `cwd:str` `argv:list<str>` `env:list<pair>` `flags:u8` `place:str` |
 | 0x04 | `opened` | H→T | new id, or 0 | `req:u32` `error:str` |
 | 0x05 | `attach` | T→H | ✓ | `cols:u16` `rows:u16` `have:u64` `formats:list<str>` `flags:u8` (1: handoff, §2.3) |
-| 0x06 | `snapshot` | H→T | ✓ | `at:u64` `format:str` `cols:u16` `rows:u16` `data:bytes` |
+| 0x06 | `snapshot` | H→T | ✓ | `at:u64` `format:str` `cols:u16` `rows:u16` `data:bytes`: the screen at `at`, for a screen of that size (§6, §8) |
 | 0x07 | `out` | H→T | ✓ | `data:bytes` |
 | 0x08 | `in` | T→H | ✓ | `data:bytes` |
 | 0x09 | `size` | T→H | ✓ | `cols:u16` `rows:u16` `px_w:u16` `px_h:u16` |
-| 0x0a | `sized` | H→T | ✓ | `cols:u16` `rows:u16` `yours:u8` |
+| 0x0a | `sized` | H→T | ✓ | `cols:u16` `rows:u16`: a size mark in the tab's stream (§8.1), only to a terminal that lists `sized` |
 | 0x0b | `ack` | T→H | ✓ | `upto:u64` |
 | 0x0c | `checkpoint` | T→H | ✓ | `at:u64` `format:str` `data:bytes` |
 | 0x0d | `detach` | T→H | ✓ | — |
@@ -264,7 +351,7 @@ frame's `tab` is 0.
 | 0x25 | `credit` | ↔ | — | `chan:u32` `bytes:u32` |
 | 0x26 | `shut` | ↔ | — | `chan:u32` `how:u8` (0 no more writes, 1 both ways) |
 | 0x27 | `ports` | H→T | ✓ | `list<Port>` (programs in this tab that listen) |
-| 0x7e | `error` | ↔ | ✓ or — | `code:u32` `text:str` |
+| 0x7e | `error` | ↔ | ✓ or — | `code:u32` `text:str` (§5.4) |
 | 0x7f | `bye` | ↔ | — | — |
 
 ```
@@ -278,11 +365,26 @@ open.flags := bit 0 ephemeral: end the tab when the link that opened it closes, 
 **Field notes**
 
 - `argv` empty means the host's default shell.
+- `open` starts a tab and shows it to nobody: the terminal `attach`es the
+  id that `opened` brings, like any listed tab. `req` is the terminal's
+  own number for the request, echoed in `opened`.
+- `attach.have` is the offset the terminal already holds the tab's output
+  up to. All ones (`0xffffffffffffffff`) means *nothing*.
+- `attach.cols`/`rows` are the size the terminal shows the tab at. Not
+  zero, they set the tab's size as `size` does (§8).
+- `tabs` is always the whole list, never a change to one.
+- `ended.code` is the program's exit status; a program killed by signal
+  *n* reads as 128 + *n*, and −1 means the host does not know.
+- `meta` is what the host knows of a tab that the terminal may not: a
+  title it was given, the program's folder and name as the OS reports
+  them. The same three fields are in `TabInfo`.
+- `claim` makes a tab opened with `open.flags` bit 0 an ordinary one: it
+  no longer ends with the link that opened it.
 - `open.place` empty means the host itself. A relay (caps `relay`) opens
   the tab at that place instead, and answers with its own id for it. A
   terminal sets it only when the host lists `relay`.
 - `env` is added on top of the host's own environment.
-- `who` names the software, for example `hand 0.5.0`.
+- `who` names the software, for example `myterm 1.0`.
 - `place` is how the host names its machine, for example `dev`. It is shown
   to the user.
 - `caps` is a list of `name` or `name=value` entries:
@@ -305,31 +407,39 @@ open.flags := bit 0 ephemeral: end the tab when the link that opened it closes, 
   - `ping`: the side answers `ping` (§7.1). Never send `ping` to a peer
     that does not list it.
   - `restore`: the host keeps tabs across its own restart (§6.1).
+  - `sized` (a terminal's): it keeps to size marks (§8.1).
+  - `handoff=<kind>`: the host can hand over a pty (§2.3).
   - `x-<vendor>-<name>`: extensions.
 
 ### 5.1 A tab's life, as types
 
 Each tab, per link, is in exactly one state. Only the listed frames are
 legal in each state. A frame that is not legal is dropped, and an `error`
-MAY be sent.
+2 MAY be sent.
 
 ```
   Restored ── attach ──┐      (the host starts the program again, §6.1)
             open/opened ─┤            ┌─ ended ──► Gone(code)
                          ▼            │
   Listed ── attach ──► Shown(at) ─────┤
-     ▲                  │  out  in  size  sized  ack  checkpoint  meta  took  mode
-     └──── detach ──────┘
+     ▲                  │  out  in  size  sized  ack  checkpoint  meta  took  mode  snapshot
+     ├──── detach ──────┤
+     └─── error 5 ──────┘      (another link attached it, §8)
                         └─ end ──► (host hangs up) ──► ended ──► Gone
 ```
 
 - `Restored`: listed with state 3. Its program is gone, its screen is not.
   `end` discards it.
 - `Listed`: the tab is in `tabs`, and no `out` flows for it on this link.
+  `end` is legal here too: a terminal may end a tab it does not show.
 - `Shown(at)`: the host sends `snapshot(at)` (if needed), then `out` frames
   whose bytes continue from offset `at`, with no gap or overlap. This holds
-  until `detach`, `ended`, or the link closes.
+  until `detach`, `ended`, `error` 5, or the link closes. A `snapshot` in
+  the middle of it starts the count again from its own `at` (§6).
 - `Gone`: terminal. The id is never reused by that host.
+
+An `attach` that fails leaves the tab as it was, and says why: `error` 1
+(no such tab), 3 (another terminal keeps it) or 6 (§6.1).
 
 Closing a link, through `bye` or a crash, detaches every tab shown on it.
 **It never ends them.** The only things that end a tab are `end`, or the
@@ -385,24 +495,54 @@ What a terminal may do with it:
 
 A host that cannot read its pty's modes (ConPTY) never sends `mode`.
 
+### 5.4 Errors
+
+`error.code` is for the program, `error.text` for the person: a terminal
+shows the text and acts on the code. `tab` 0 means the error is about the
+link. A code a receiver does not know is code 0 to it.
+
+| code | name | about | means | the receiver |
+|---|---|---|---|---|
+| 0 | — | either | only the text says | shows it |
+| 1 | `no-tab` | a tab | no such tab: it ended, or never was | forgets the tab |
+| 2 | `refused` | either | a frame this side does not take, or not in this state (§5.1) | has a bug, or a newer peer |
+| 3 | `busy` | a tab | another terminal has the tab and keeps it (§8) | lists it as shown elsewhere; MAY ask again on the user's word |
+| 4 | `place` | a place | a place could not be reached, or could not do what was asked (§11) | shows the text |
+| 5 | `taken` | a tab | another terminal attached the tab this link showed (§8) | stops sending for it; offers to take it back |
+| 6 | `no-revive` | a tab | a restored tab's program could not be started (§6.1) | leaves it restored |
+| 7 | `too-old` | the link | the sender needs a newer peer for what was asked (§4.4) | carries on without it |
+| 8 | `inexact` | a tab | the snapshot that follows may not be the screen as it was: the host dropped output (§6), or could not read some at the size it was drawn for (§8) | MAY say so; the program's next redraw makes it exact |
+
+No error closes a link. A side that must close one sends `bye`.
+
 ## 6. Offsets, resume, snapshots
 
 On `attach(have)`:
 
-- **Resume:** if the host still holds the output from `have` onward, it
-  MUST send `out` starting at `have` and no snapshot. This is a reconnect:
-  exact, and with no redraw.
-- **Otherwise** it sends `snapshot(at)` and then `out` from `at`.
+- **Resume:** if the host still holds the output from `have` onward, and
+  all of it was produced at the size the tab has now (§8), it MUST send
+  `out` starting at `have` and no snapshot. This is a reconnect: exact,
+  and with no redraw.
+- **Otherwise** it sends `snapshot(at)` and then `out` from `at`. A host
+  that still holds a tab's output from offset 0, all of it produced at the
+  tab's size, MAY leave the snapshot out and send `out` from 0: the bytes
+  are the tab. A terminal that asked with `have` = *nothing* and is sent
+  no snapshot counts from 0.
+
+A snapshot MAY also arrive in the middle of a shown tab's stream: the host
+skipped ahead (§7). The terminal replaces the tab's screen and history
+with it and goes on from its `at`.
 
 A snapshot is identified by `format`:
 
 - `vt` (REQUIRED): bytes that, fed to a terminal in its initial state of
   `cols × rows`, recreate the scrollback the host kept, the screen, the
   cursor, the modes, the title and the alternate screen. Any terminal can
-  consume it, because it is just VT.
-- Other formats, such as `x-toe-pack-1` (hand), are used only when both
-  sides list them. The terminal lists what it reads in `attach.formats`,
-  and the host picks the first one it can write.
+  consume it, because it is just VT. It means what it says only on a
+  screen of exactly that size (§8).
+- Other formats are used only when both sides list them (Appendix C has
+  one). The terminal lists what it reads in `attach.formats`, and the
+  host picks the first one it can write.
 
 **A host without an emulator** gets its snapshots from the terminal, so the
 work is not duplicated:
@@ -416,11 +556,13 @@ work is not duplicated:
   with an emulator, after folding it into that emulator.
 - A host with neither SHOULD keep output from 0, MAY cap it, and then
   serves `vt` snapshots made of the bytes it kept. That is faithful only if
-  nothing was dropped, and it says so with `error`.
+  nothing was dropped; if something was, it sends `error` 8 before the
+  snapshot.
 
-**Recommended:** a terminal checkpoints when the unacknowledged history
-since its last checkpoint passes ¼ of the host's `window`, when output has
-been idle for 2 s, and before `detach` or `bye`.
+**Recommended:** a terminal checkpoints when the output since its last
+checkpoint passes 1 MiB, when output has been idle for a second or two,
+right after a `size` it sent has taken effect (so the host's newest screen
+is one of the tab's size), and before `detach` or `bye`.
 
 ### 6.1 Surviving the host's restart
 
@@ -429,9 +571,10 @@ Programs die with their machine. Their screens need not. A host that lists
 newest snapshot and the output after it, its size, title and **current**
 folder (where the program is now, not where it started).
 
-- It writes that often enough to lose little to a power cut (hand: every
-  30 s while a tab prints, 2 s after a tab opens, ends or moves), and in
-  full when asked to stop (`SIGTERM`, a session ending, a shutdown).
+- It writes that often enough to lose little to a power cut (every 30 s
+  while a tab prints and 2 s after a tab opens, ends or moves is a good
+  rhythm), and in full when asked to stop (`SIGTERM`, a session ending, a
+  shutdown).
 - A tab that ended, or that a terminal ended, is never brought back.
 - After the restart, under its new `instance`, the host lists each kept tab
   with its old id and state `restored`.
@@ -459,6 +602,13 @@ is no more secret than scrollback, and no less.
   - buffer it;
   - or **skip ahead** with a fresh snapshot, for slow links. A host SHOULD
     skip ahead rather than block a program because a network is slow.
+- A snapshot that skips ahead starts the count again at its `at`. A host
+  MUST NOT skip ahead before the terminal has acked at or past the point
+  its stream last started from (the offset it resumed at, or the last
+  snapshot's `at`): a terminal that stops reading is owed one snapshot and
+  one window, not one after another for as long as the program prints.
+- A terminal acks a snapshot as it acks output: `ack(at)` once it has
+  read it.
 
 ### 7.1 Liveness
 
@@ -470,21 +620,101 @@ notices after minutes, ssh's keepalives notice only for their own hop.
 - A side that lists `ping` answers each `ping` with `pong(id)` at once,
   ahead of queued output if it can.
 - A side MAY ping a peer that lists `ping` when the link has been quiet
-  for a while (hand: 5 s). A link that brings nothing at all for 3 pings'
-  worth (hand: 15 s) is dead: close it and reconnect.
+  for a while (5 s is usual). A link that brings nothing at all for 3
+  pings' worth (15 s) is dead: close it and reconnect. An in-band link
+  is stricter, and not optional (§2.2).
 - The time from `ping` to `pong` is the link's round trip; a terminal can
   show it (*dev · 84 ms*) and use it to decide when to predict echo (§5.3).
 
 ## 8. Size
 
-A tab has one size at a time.
+A tab has **one size** and **one terminal**: the link that attached it
+last.
 
-- The most recent `size` from any link sets it.
-- The host tells every link showing the tab with `sized(cols, rows, yours)`.
-- A terminal that does not own the size shows the tab at the owner's size
-  (cropped or padded), and SHOULD offer to take it over. It takes it over by
-  sending `size`.
-- A terminal SHOULD send `size` when the user types into the tab.
+- **`attach` takes the tab.** If another link showed it, the host sends
+  that link `error` 5 for the tab, and from then on the tab is merely
+  listed there: no `out` comes, and its `in` and `size` are dropped.
+- **The user decides who has a tab, by using it.** A terminal that was
+  sent `error` 5 SHOULD say where the tab went and offer it back, and
+  attach again only on the user's word (a key typed into it, a click).
+  Never by itself: two terminals that each take a tab back on their own
+  trade it for ever.
+- **A host that cannot take a tab from the link that has it** refuses the
+  attach with `error` 3 and changes nothing. That is the case while the
+  tab's pty is handed to that link (§2.3): nobody else can read it.
+- An `attach` with `cols` and `rows` not zero sets the tab's size before
+  anything is sent for it. `size` sets it afterwards. `px_w` and `px_h`
+  are the grid in pixels, 0 if unknown; programs that draw pictures read
+  them, so a change of those alone is a change too.
+- A `size` for a tab the link does not show is dropped.
+- A host clamps what it is told to what a screen can be (§12.1).
+
+**Output is drawn for a size.** A program draws for the size its tty had
+when it wrote: a full-screen program addresses rows and columns, a shell
+counts the rows of its prompt. Read by a screen of another size, those
+bytes are not a slightly different picture. They are a wrong one: boxes
+redrawn across each other, a status line in the middle of the text. No
+later byte repairs what scrolled away. So THP never hands a terminal
+output drawn for another size than the one it was told:
+
+1. **A host resumes only within one size.** `attach(have)` is answered
+   with `out` from `have` only if the tab's size has not changed since
+   offset `have`, counting the change this attach itself makes. Otherwise
+   the answer is a snapshot (§6). A host needs one number per tab for
+   this: the offset at which its size last changed.
+2. **A snapshot is made for the size it says.** `snapshot.cols` and
+   `rows` are the tab's size when it is sent, which is the size the attach
+   asked for. A host that keeps a screen (an emulator, or a terminal's
+   checkpoint) reads every byte into it at the size the byte was produced
+   at: it folds what it holds before it applies a change of size, and
+   resizes the kept screen after. A host with no emulator cannot resize a
+   checkpoint: it serves it as it was given, saying the size the tab had
+   when it was given (rule 3 does the rest), and output it holds from
+   before a later change of size it either marks (§8.1) or sends after
+   `error` 8.
+3. **A terminal reads a snapshot at the snapshot's size.** If that is not
+   the size it shows the tab at (it resized while the attach was on its
+   way, or the host is of version 1), it feeds the snapshot to a screen of
+   `snapshot.cols × rows`, resizes that screen to its own as it would on a
+   window resize, and sends `size` again.
+4. **Towards a version 1 host**, which resumes whenever it holds the
+   bytes, a terminal attaches with `have` = *nothing* whenever another
+   link has shown the tab since it last did (it was sent `error` 5, or
+   `tabs` listed the tab as shown while it did not show it).
+
+Draft 2 let several terminals show one tab, at one terminal's size,
+cropped or padded in the others. Nobody built it, and a tab drawn for
+someone else's window is the thing users leave multiplexers over. Looking
+at a tab another terminal has, without taking it, is a different need
+with a different answer: a picture of its screen (Appendix C,
+`x-hand-peek`).
+
+### 8.1 Size marks: `sized` (optional)
+
+One race is left, and every remote terminal has it: a terminal resizes,
+and the bytes still on their way were drawn for the old size. Over a slow
+link that is a torn screen on every resize.
+
+A terminal that lists `sized` in caps asks to be told **where in the
+stream each size begins**. To such a terminal the host sends
+`sized(cols, rows)` for a shown tab:
+
+- right after the `snapshot` (or `took`) that answers its `attach`, saying
+  the size the stream starts at;
+- where a change of size takes effect, between two `out` frames: the host
+  reads what the pty holds, applies the size, and sends the mark before
+  any `out` it reads after.
+
+The terminal keeps its screen for that tab at the last marked size, and
+changes it when it reads a mark, not when its window changes. Between its
+own `size` and the mark that answers it, it shows the old grid in the new
+window, padded or cropped, for as long as one round trip takes.
+
+With marks a host MAY resume across a change of size (rule 1), sending a
+mark at each change it kept: the terminal reads every byte at the size it
+was drawn for, and ends at its own. A host that kept none of that sends a
+snapshot, as it would without marks. A host never sends `sized` to a
+terminal that does not list it.
 
 ## 9. Layout
 
@@ -493,6 +723,18 @@ returns it after `hello`. Terminals put their own arrangement in it: windows,
 which tabs are split together, focus. Hosts never interpret it.
 
 ## 10. Security
+
+What each side can be made to do, and by whom:
+
+| who | can | cannot | because |
+|---|---|---|---|
+| a program in a tab, a `cat`'d file | write `ESC _ thp ? 1 ESC \`, and so make the terminal *offer* its tabs | show anything, or read a key, until the user says yes | consent (§4.2) |
+| the same | write frames once it holds a link | do more than a program in that tty already can: show output, read what is typed into its own tabs | "what a host may cause", below |
+| pasted text, a file dragged in | reach the host's tty as bytes | be taken for the terminal's frames | the key was never on screen (§2.2); a terminal strips APC from pastes |
+| another user on the machine | — | reach a local link | owner-only sockets, checked peer |
+| the network | drop, delay or reorder nothing THP sees | read or alter a link | THP runs inside ssh, or a local socket; it has no listener |
+| a hostile or broken host | waste the terminal's time | make it allocate without bound, run a program, open a file, touch another tab | §3 limits, "what a host may cause" |
+| a hostile or broken terminal | run programs on the host as its user (that is what a terminal is for) | hurt another link's tabs, or the host | §12.1 |
 
 - **Direct transports** inherit their channel's authentication. A local
   socket MUST be accessible only to its owner, for example a `0700`
@@ -514,8 +756,10 @@ which tabs are split together, focus. Hosts never interpret it.
 
 ## 11. Nesting and relays
 
-A terminal may itself be a host. hand's keeper, for example, relays dev's
-tabs to the hand window.
+A terminal may itself be a host: a host on your own machine that holds a
+link to the host on dev shows dev's tabs to your window as its own. That
+is a relay, and it is how a remote tab survives your terminal, your
+network and your reboot at once.
 
 - Ids are per link. A relay maps them.
 - A relay lists each relayed tab with `TabInfo.place` set to where it runs
@@ -554,20 +798,17 @@ tabs to the hand window.
 
 | level | host | terminal |
 |---|---|---|
-| **1. Show** | `hello` `tabs` `attach` `out` `in` `size` `detach` `end` `ended`, `vt` snapshots | `hello`, show `Listed` tabs, attach, `in`, `size`, `end` |
-| **2. Resume** | keep output and honour `have` | remember offsets and reattach with `have` |
+| **1. Show** | `hello` `tabs` `open` `attach` `out` `in` `size` `ack` `detach` `end` `ended` `error`, `vt` snapshots, one terminal per tab (§8) | `hello`, show `Listed` tabs, `attach`, read a `vt` snapshot at its size (§8), `in`, `size`, `ack`, `end`, act on `error` 1, 3 and 5 |
+| **2. Resume** | keep output and honour `have`, within one size (§8) | remember offsets and reattach with `have` |
 | **3. Keep** | `checkpoint` in caps | send `checkpoint` |
 | **4. Arrange** | `layout` | send and restore `layout` |
 | **5. Survive** | `ping`, `took`, `restore` (§6.1) | `ping` and reconnect; check `took` after reattach (§5.2) |
-| **In-band** | §4.2 discovery | §4.2, plus consent, plus key |
+| **In-band** | §4.2 discovery, §2.2's three rules | §4.2, plus consent, plus key, plus the 5 s rule |
 
 A minimal level 1+2+3 host has no emulator: it is ptys, a ring buffer per
-tab, and this framing. `mode` (§5.3) is optional at every level.
-
-`hand keep` (the reference host) meets levels 1–5. toe gives any host the
-hard parts: the codec (`toe/thp/thp.hpp`, fuzzed in `tests/thp_test.cpp`),
-and `vt` snapshots from a model (`toe/term/snapshot.hpp`, checked exact in
-`tests/paint_test.cpp`).
+tab, and this framing. `mode` (§5.3), size marks (§8.1), handoff (§2.3),
+relays (§11) and channels (§13) are optional at every level: each is asked
+for by name, and a peer that does not know the name loses nothing else.
 
 ### 12.1 A robust host
 
@@ -607,13 +848,48 @@ but a host that breaks one can lose every tab it holds:
 A host may replace its own binary without dropping a link. THP makes this
 possible because a link's whole state is its socket, its offsets and the
 bytes in flight. A decoder hands its unconsumed bytes over (`pending()`), and
-an encoder's unsent queue is plain bytes. On POSIX, `hand keep` writes that
-state, keeps every descriptor across `exec`, and becomes the new binary in
+an encoder's unsent queue is plain bytes. On POSIX a host can write that
+state, keep every descriptor across `exec`, and become the new binary in
 the same process. Terminals see no gap and no new `hello`. A host that does
 this SHOULD first have the new binary read the state in a separate process,
-and stay as it is if that fails. It MAY say so in `hello` with vendor caps.
-`hand keep` sends `x-hand-pid`, `x-hand-gen` (the generation, +1 per
-upgrade), `x-hand-since` and `x-hand-refused`.
+and stay as it is if that fails. It MAY say so in `hello` with vendor caps
+(Appendix C).
+
+### 12.3 Proving it
+
+A claim to speak THP is checked, not read:
+
+- **A codec**: `docs/thp-vectors.json` holds every message as the values
+  it carries and the bytes it is, the rules of §3 as bytes a decoder must
+  take and what it must read them as, and the tty carrier as the exact
+  strings (Appendix B). `tools/thp_vectors.py` is a whole codec in Python,
+  written from §3 and §5 alone, that passes them: about what a codec
+  costs in any language.
+- **A host**: `thp-check -- <command>` runs a host's stdio entry point
+  (§2.1) as a terminal with no window. It opens tabs running small shell
+  programs whose output it can predict and holds the host to what a
+  terminal may rely on: byte for byte where the spec is byte for byte
+  (offsets, resume, the window), and by reading the host's snapshots with
+  an emulator where it is about screens. Each line names its section.
+
+  ```
+  $ thp-check -- ssh dev thp-host --stdio
+    ok    §6     `attach(have)` resumes: no snapshot, and `out` goes on at that very byte
+    ok    §8     a second link's `attach` takes the tab: the first is sent `error` 5 for it
+    ok    §7     no more than `window` bytes of `out` are sent ahead of the terminal's `ack`
+    …
+  PASS: 31 held, 0 failed, 2 notes
+  ```
+- **A terminal** is written against a host that is known to be right.
+  `thp-host` is a whole host in one file, with no emulator: ptys, the
+  output it kept, where in it each tab's size changed, and the framing.
+  It passes `thp-check`, it is the other end to develop a terminal
+  against (`thp-host --stdio` over ssh, or its unix socket), and it is
+  the measure of the claim on this page that a host is a few hundred
+  lines.
+
+A checker for terminals, driving one through the in-band carrier, is the
+missing piece (§15).
 
 ## 13. Channels: forwards, proxies, agents
 
@@ -727,20 +1003,47 @@ machines.
 | forwards and agent survive a drop | no | no | no | no | yes (§13) |
 | open standard, any host and terminal | no | no | no | no | yes |
 
+## 15. Status
+
+A proposal earns trust by saying what runs. As of this draft:
+
+| part | specified | reference code | shipped in |
+|---|---|---|---|
+| frames, codec, evolution rules (§3) | yes | toe `thp.hpp`; an independent Python codec passes the vectors | hand, `thp-host` |
+| direct transport, levels 1–5 (§5–§8, §12) | yes | checked by `thp-check` | `hand keep` (host), hand's relay (terminal) |
+| a host with no emulator, levels 1–4 | yes | `thp-host`, checked by `thp-check` | reference only |
+| handoff (§2.3) | yes | — | hand: every local tab, POSIX and ConPTY |
+| restored tabs (§6.1), in-place upgrade (§12.2) | yes | — | `hand keep` |
+| relays (§11) | yes | — | `hand keep`, in daily use over ssh |
+| channels (§13) | yes | codec | nothing yet |
+| size marks (§8.1) | yes | host side in `thp-host` | no terminal yet |
+| in-band transport (§2.2, §4.2) | yes | toe `inband.hpp` (carrier, scanner, tests) | nothing yet: no host asks, no terminal answers |
+| a second, independent terminal | — | — | wanted |
+
+Two things follow. The in-band carrier and channels are the parts most
+open to change: their bytes are fixed by tests, but nobody has lived with
+them. And every
+shipped implementation so far comes from one codebase; the vectors, the
+Python codec, `thp-check` and `thp-host` exist so that the next one need
+not.
+
+Comments, corrections and implementations: the repository this file is in.
+
 ## Appendix A. Example: `ssh dev`, then dev's tabs open locally
 
 ```
-you type     ssh dev                       (in a hand tab)
+you type     ssh dev                       (in a tab of your terminal)
 dev's shell  runs its THP host's hook:     ESC _ thp ? 1 ESC \  ESC [ c
-hand         replies (input):              ESC _ thp ! 1 ; k3J9…Qa ESC \   ESC [ ? 62 ; … c
-host         ESC _ thp ; <hello{1, "hand 0.5", "dev", [checkpoint, window=1048576, direct=hand keep --stdio]}> ESC \
+terminal     replies (input):              ESC _ thp ! 1 ; k3J9…Qa ESC \   ESC [ ? 62 ; … c
+host         ESC _ thp ; <hello{2, "thp-host 0.1", "dev", [checkpoint, ping, snap=vt, direct=thp-host --stdio]}> ESC \
 host         ESC _ thp ; <tabs[{7,"vim",…},{9,"cargo watch",…}]> ESC \
-hand         chip on the tab:              dev has 2 tabs · Open
+terminal     ESC _ thp ; k3J9…Qa ; <hello{2, "myterm 1.0", "", [window=1048576]}> ESC \
+terminal     chip on the tab:              dev has 2 tabs · Open
 you click    Open
-hand         ESC _ thp ; k3J9…Qa ; <attach tab=7 {120,40, have=~0, [x-toe-pack-1, vt]}> ESC \  (and tab 9)
-host         snapshot(7, at=48213, x-toe-pack-1) out(7, …)  ...
+terminal     ESC _ thp ; k3J9…Qa ; <attach tab=7 {120,40, have=nothing, [vt]}> ESC \  (and tab 9)
+host         took(7, 0)  snapshot(7, at=48213, vt, 120x40)  out(7, …)  ...
              the two tabs appear next to yours, marked "dev"
-later        hand opens `ssh dev hand keep --stdio` and moves both tabs there with have=<offsets>
+later        the terminal opens `ssh dev thp-host --stdio` and moves both tabs there with have=<offsets>
 ```
 
 ## Appendix B. Test vectors
@@ -751,5 +1054,157 @@ later        hand opens `ssh dev hand keep --stdio` and moves both tabs there wi
 19 00 00 00  01  00 00 00 00 00 00 00 00  01 00  01 00 00 00 61  01 00 00 00 62  00 00 00 00
 ```
 
-toe's `thp` test (`tests/thp_test.cpp`) round-trips every message and
-checks that skipping and defaulting behave as §3 requires.
+`docs/thp-vectors.json` has the rest, for a codec in any language:
+
+- `frames`: every message of §5, as `fields` (its values in wire order)
+  and `hex` (its bytes). Encode the one, compare with the other; decode
+  the other, compare with the one.
+- `decoding`: the rules of §3 as bytes a decoder must take and what it
+  must read them as: a message, nothing (a frame it skips, or half of
+  one), or damage (close the link).
+- `inband`: the tty carrier (§2.2, §4.2) as the exact strings, with the
+  frame each carries.
+
+The file is generated from the reference codec, and a test fails when the
+two part ways (`tests/thp_vectors_test.cpp`). `tools/thp_vectors.py` reads
+it with a codec of its own.
+
+## Appendix C. Registered extensions
+
+Types `0x80–0xbf` have one meaning each, listed here, and are sent only
+to a peer that lists the extension's name in `caps` (§3 rule 4). To add
+one: pick a name `x-<vendor>-<name>` and free numbers, and send a change
+to this table with the bodies. A number is never reused. An extension
+that two independent implementations ship is a candidate for a core type
+and a name without `x-`.
+
+| type | name | dir | cap | body |
+|---|---|---|---|---|
+| 0x80 | `reach` | T→H | `x-hand-place` | `name:str` `argv:list<str>`: reach place `name` by running `argv`, whose stdio speaks THP |
+| 0x81 | `leave` | T→H | `x-hand-place` | `name:str`: drop the link to that place (its tabs live on there) |
+| 0x82 | `places` | H→T | `x-hand-place` | `list<PlaceInfo>`: every place and how its link is, after `hello` and on change |
+| 0x83 | `ask` | T→H | `x-hand-place` | `id:u32` `place:str` `text:str` `kind:u8`: a question ssh has for the user (askpass) |
+| 0x84 | `prompt` | H→T | `x-hand-prompt` | `id:u32` `place:str` `text:str` `kind:u8` `done:u8`: that question, to every terminal that can show it |
+| 0x85 | `answer` | ↔ | `x-hand-prompt` | `id:u32` `cancel:u8` `text:str` |
+| 0x86 | `take` | T→H | `x-hand-yield` | `tab:u64`: the `attach` of that tab that follows is the user's word; a terminal that holds it is asked to let go instead of the attach being refused |
+| 0x87 | `yield` | H→T | `x-hand-yield` | `tab:u64` `by:str`: another terminal asks for this tab; the one that has it detaches, or keeps it and the asker is sent `error` 3 after 3 s |
+| 0x88 | `lent` | H→T | `x-hand-yield` or `x-hand-lent` | `list<OpenTab>`: this host's tabs that only a link from another machine shows, and whose |
+| 0x89 | `named` | T→H | `x-hand-title` | `tab:u64` `title:str`: the tab's title, from the terminal that reads its output (a handed-off tab is read by nobody else) |
+| 0x8a | `peek` | T→H | `x-hand-peek` | `req:u32` `tab:u64` `have:u64` `wait:u8`: the tab's screen as it is now, unless it is still as at `have`; with `wait`, held until it changes |
+| 0x8b | `peeked` | H→T | `x-hand-peek` | `req:u32` `tab:u64` `state:u8` (0 screen, 1 same, 2 none) `at:u64` `cols:u16` `rows:u16` `why:str` `data:bytes` |
+
+These carry their tab in the body; the frame's `tab` is 0. The records
+(`PlaceInfo`, `OpenTab`) and every field's meaning are in hand's
+`include/hand/core/keep_wire.hpp`, in the same form as toe's `thp.hpp`.
+
+What they are for, since any host and terminal may want the same:
+
+- **`take`/`yield`** move a tab between terminals by asking, where a bare
+  `attach` takes. They are how a tab whose pty is handed off (§2.3) can
+  move at all.
+- **`peek`** shows a tab another terminal has, without taking it, resizing
+  it or asking anyone: a tab overview, a preview, a second screen that
+  follows along. Nothing is attached; the answer is the screen alone, at
+  the size its terminal gave it.
+- **`named`** lets the terminal that reads a tab's output tell the host
+  the title its program set, so every other terminal lists it by name.
+
+Caps that carry no frames: `x-hand-sized` (what version 2 now says for
+every host: no resume across a change of size, §8), `x-hand-held` (this
+link lets go of a tab when asked), `x-hand-upgrade`, `x-hand-pid`,
+`x-hand-gen` (+1 per upgrade in place, §12.2), `x-hand-since`,
+`x-hand-refused`. Snapshot format: `x-toe-pack-1`, toe's own screen and
+history, cell for cell (`toe/term/pack.hpp`); a pack says its size, and a
+reader resizes it to its own.
+
+## Appendix D. A terminal in a day
+
+Levels 1 and 2, for a terminal that already draws tabs. Per THP tab you
+keep three things: its id, the offset you have read up to (`at`), and the
+screen you already have a type for.
+
+```
+the link comes up     send hello{2, "myterm 1.0", "", ["window=1048576"]}
+hello                 remember the host's version and caps
+tabs(list)            offer the ones you do not show; drop what left the list
+the user opens one    send attach{tab, cols, rows, have = nothing, ["vt"]};  at = 0
+snapshot(tab)         a fresh screen of snapshot.cols x snapshot.rows; feed it data;
+                      at = snapshot.at;  if that is not your size: resize it, send size
+out(tab, bytes)       feed them;  at += len(bytes);  now and then: send ack{tab, at}
+a key, a paste        send in{tab, bytes}          (exactly what you would write to a pty)
+the window resizes    send size{tab, cols, rows, px_w, px_h}
+ended(tab, code)      the program exited: say so, the tab is over
+error(tab, 5)         another terminal took it: stop typing into it, offer it back
+                      (taking it back is attach again)
+error(tab, 1)         it is gone: forget it
+the link drops        keep every screen. Reconnect, hello, and for each tab you showed:
+                      send attach{tab, cols, rows, have = at, ["vt"]}
+                      out simply goes on -- or a snapshot comes, and you start from it
+the user closes it    detach (it keeps running) or end (it does not): your choice of UI
+you quit              bye
+```
+
+That is all of it. What you did not write: an emulator inside an emulator,
+a passthrough for every escape sequence you support, a second scrollback.
+
+Three things are easy to get wrong:
+
+- **Ack what you have processed**, not what you have received (§7), and
+  do ack: a host stops at `window` bytes.
+- **Read a snapshot at the size it says** (§8 rule 3), then resize.
+- **Never take a tab back by yourself** (§8): only on the user's word.
+
+The other end, to test against: `thp-host` (§12.3), over its socket or
+`ssh dev thp-host --stdio`. A host is the same exercise from the other
+side, and `tools/thp_host.cpp` is one, whole, to read before you write.
+
+## Appendix E. Changes since draft 2
+
+Nothing on the wire was removed or renumbered: a draft 2 peer and a draft
+3 peer talk.
+
+- **`hello.version` is 2** (§4.4), and says what a peer may rely on. The
+  in-band question keeps its own number (§4.2).
+- **One terminal per tab** (§8). Draft 2's shared tab (one size owner,
+  the others cropped or padded) is gone; no host built it. `attach` takes
+  a tab, and the terminal that had it is sent `error` 5.
+- **Output is drawn for a size** (§8). A host resumes only within one
+  size; a snapshot says the size it is made for; a terminal reads it at
+  that size. Draft 2 required a resume whenever the bytes were held,
+  which put output drawn for one window on the screen of another.
+- **`sized` (0x0a) is a size mark** in a tab's stream (§8.1), for a
+  terminal that asks. It was draft 2's notice of whose size a shared tab
+  had, and lost its third field with that meaning.
+- **`error` codes are a table** (§5.4); draft 2 left them to the text.
+- **The terminal speaks first** on a direct link (§4.1), and `open` is
+  said not to attach (§5).
+- **Flow**: a host may skip ahead only once the terminal has acked where
+  its stream last started (§7). Draft 2 let a host send a terminal that
+  had stopped reading one snapshot after another.
+- **In-band links** gained the rules a tty needs (§2.2): the host owns
+  its tty, and a terminal stops sending on a link that has gone quiet.
+- **Type numbers `0x80–0xbf` are registered** (§3, Appendix C).
+- **Proof**: test vectors, a checker for hosts, a reference host with no
+  emulator (§12.3), and a status table (§15).
+
+## Appendix F. Numbers
+
+Defaults, where the text gives one. All but the first two are advice.
+
+| what | value | § |
+|---|---|---|
+| frame header | 13 bytes: `len:u32` `type:u8` `tab:u64` | 3 |
+| in-band part | 3072 frame bytes (4096 base64 characters) per APC string | 2.2 |
+| largest frame a side must take | 1 MiB, more if it says `max=` | 3 |
+| longest list | 65536 elements | 3 |
+| `hello` deadline | 5 s | 4.1 |
+| in-band: wait for the answer | 1 s | 4.2 |
+| in-band: the host says something every | 2 s | 2.2 |
+| in-band: a terminal stops sending after silence of | 5 s | 2.2 |
+| flow window, if `window=` is absent | 1 MiB | 7 |
+| keys typed before a reattach are never re-sent if older than | 1 s | 5.2 |
+| `ping` when quiet for | 5 s; dead after 15 s | 7.1 |
+| channel credit | 256 KiB | 13.5 |
+| a terminal checkpoints | every 1 MiB, after 1–2 s idle, after a `size`, before `detach` | 6 |
+| a restoring host writes | every 30 s while printing, 2 s after a change | 6.1 |
+

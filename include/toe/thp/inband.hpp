@@ -30,6 +30,9 @@
 namespace toe::thp::inband {
 
 inline constexpr std::size_t kPart = 3072;   ///< frame bytes per APC string (4096 base64 characters)
+/// The carrier's own revision: the number in the question and its answer.
+/// Not the protocol's version -- that is `hello.version`, said once the link is up.
+inline constexpr std::uint16_t kCarrier = 1;
 
 /// RFC 4648 §4, with padding.
 [[nodiscard]] std::string encode_base64(std::string_view bytes);
@@ -44,9 +47,9 @@ inline constexpr std::size_t kPart = 3072;   ///< frame bytes per APC string (40
 /// Terminal -> host: the same, signed with the discovery key.
 [[nodiscard]] std::string wrap(std::string_view frame, std::string_view key);
 /// The host's question, with the DA1 that tells it "no" when no answer comes first.
-[[nodiscard]] std::string query(std::uint16_t version = kVersion);
+[[nodiscard]] std::string query(std::uint16_t version = kCarrier);
 /// The terminal's answer (on the input stream).
-[[nodiscard]] std::string answer(std::string_view key, std::uint16_t version = kVersion);
+[[nodiscard]] std::string answer(std::string_view key, std::uint16_t version = kCarrier);
 
 // ── reading ─────────────────────────────────────────────────────────────────
 

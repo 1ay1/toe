@@ -75,6 +75,25 @@ add_executable(thp_test thp_test.cpp)
 target_link_libraries(thp_test PRIVATE toe::toe)
 add_test(NAME thp COMMAND thp_test)
 
+# docs/thp-vectors.json (test vectors for a THP codec in any language) is what
+# this codec writes: the file and the codec cannot part ways.
+add_executable(thp_vectors_test thp_vectors_test.cpp)
+target_link_libraries(thp_vectors_test PRIVATE toe::toe)
+add_test(NAME thp_vectors COMMAND thp_vectors_test ${PROJECT_SOURCE_DIR}/docs/thp-vectors.json)
+# ...and a codec written from the spec alone, in another language, reads them
+# (tools/thp_vectors.py): the document is enough to implement from.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME thp_vectors_py
+           COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/thp_vectors.py ${PROJECT_SOURCE_DIR}/docs/thp-vectors.json)
+endif()
+# thp-host (a whole host, no emulator) keeps the spec, as thp-check reads it.
+if(TARGET thp-check AND TARGET thp-host)
+  add_test(NAME thp_host
+           COMMAND thp-check -- $<TARGET_FILE:thp-host> --stdio --socket ${CMAKE_CURRENT_BINARY_DIR}/thp-host-test/sock)
+  set_tests_properties(thp_host PROPERTIES TIMEOUT 120)
+endif()
+
 add_executable(graphics_test graphics_test.cpp)
 target_link_libraries(graphics_test PRIVATE toe::toe)
 add_test(NAME graphics COMMAND graphics_test)

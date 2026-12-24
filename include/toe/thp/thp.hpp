@@ -52,11 +52,28 @@
 
 namespace toe::thp {
 
-inline constexpr std::uint16_t kVersion = 1;
+/// `hello.version`. 1: draft 2. 2: draft 3 -- a host that says 2 never resumes
+/// a tab across a change of its size (§6, §8). A peer is never refused for
+/// saying more (§4.4).
+inline constexpr std::uint16_t kVersion = 2;
 inline constexpr std::size_t kHeader = 4 + 1 + 8;           ///< len:u32 type:u8 tab:u64
 inline constexpr std::uint32_t kMaxFrame = 64u << 20;       ///< what this side accepts (caps `max=`)
 inline constexpr std::uint32_t kMaxList = 1u << 16;         ///< elements in any list of a message: more is damage
 inline constexpr std::uint64_t kNothing = ~std::uint64_t{0}; ///< attach.have: "I hold nothing"
+
+/// `error.code` (§5.4): what a program acts on. `error.text` is for a person.
+/// A code a receiver does not know is `unsaid` to it.
+namespace code {
+inline constexpr std::uint32_t unsaid = 0;      ///< only the text says
+inline constexpr std::uint32_t no_tab = 1;      ///< no such tab: it ended, or never was
+inline constexpr std::uint32_t refused = 2;     ///< the frame is not one this side takes, or not now (§5.1)
+inline constexpr std::uint32_t busy = 3;        ///< another terminal has the tab and keeps it: still listed, not shown here
+inline constexpr std::uint32_t place = 4;       ///< a place could not be reached, or could not do it (§11)
+inline constexpr std::uint32_t taken = 5;       ///< another terminal attached the tab this link showed: listed here now (§8)
+inline constexpr std::uint32_t no_revive = 6;   ///< a restored tab's program could not be started again (§6.1)
+inline constexpr std::uint32_t too_old = 7;     ///< this side needs a newer peer for what was asked (§4.4)
+inline constexpr std::uint32_t inexact = 8;     ///< the snapshot that follows may not be the screen as it was: output was dropped (§6), or not read at its size (§8)
+}  // namespace code
 
 /// A tab's id: per host (per link, through a relay). Never a bare integer.
 enum class TabId : std::uint64_t { none = 0 };
@@ -181,12 +198,17 @@ struct Size {
     auto fields(this auto& s) { return std::tie(s.cols, s.rows, s.px_w, s.px_h); }
     friend bool operator==(const Size&, const Size&) = default;
 };
+/// §8.1: a size mark in a tab's stream -- the output after it was produced at
+/// `cols` x `rows`. Sent only to a terminal that lists `sized`, which keeps its
+/// screen for the tab at the marked size as it reads: no byte is ever read at
+/// a size it was not drawn for, across a resume or its own resize. (Draft 2
+/// used the type to tell several terminals whose size a shared tab had; no
+/// host sent it, and its trailing `yours:u8` is gone.)
 struct Sized {
     static constexpr Type type = Type::sized;
     TabId tab{};
     std::uint16_t cols = 0, rows = 0;
-    std::uint8_t yours = 0;
-    auto fields(this auto& s) { return std::tie(s.cols, s.rows, s.yours); }
+    auto fields(this auto& s) { return std::tie(s.cols, s.rows); }
     friend bool operator==(const Sized&, const Sized&) = default;
 };
 struct Ack {
