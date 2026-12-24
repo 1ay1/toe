@@ -588,7 +588,11 @@ int run() {
 
 }  // namespace
 
+int check_terminal(int argc, char** argv);   // thp_check_terminal.cpp
+
 int main(int argc, char** argv) {
+    ::signal(SIGPIPE, SIG_IGN);
+    if (argc > 1 && std::string_view{argv[1]} == "--terminal") return check_terminal(argc - 2, argv + 2);
     int i = 1;
     for (; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -602,12 +606,13 @@ int main(int argc, char** argv) {
                    "       thp-check -- thp-host --stdio\n"
                    "       thp-check -- ssh dev thp-host --stdio\n"
                    "Checks a THP host against docs/THP.md. -v: the command's stderr is shown.\n"
-                   "THP_CHECK_PATIENCE=n waits n times longer for every answer (a slow machine, a far host).\n",
+                   "THP_CHECK_PATIENCE=n waits n times longer for every answer (a slow machine, a far host).\n"
+                   "       thp-check --terminal [--report PATH]\n"
+                   "Checks a terminal instead: be the host it reaches (its stdin and stdout are the link).\n",
                    stderr);
         return 2;
     }
     if (const char* p = std::getenv("THP_CHECK_PATIENCE"); p != nullptr) patience = std::clamp(std::atoi(p), 1, 60);
-    ::signal(SIGPIPE, SIG_IGN);
     std::printf("thp-check: THP draft 3 (protocol version %d), host `%s`\n", static_cast<int>(kVersion), host_argv.front().c_str());
     const int rc = run();
     std::printf("%s: %d held, %d failed, %d notes\n", failed == 0 && rc == 0 ? "PASS" : "FAIL", passed, failed, noted);

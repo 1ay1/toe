@@ -176,8 +176,11 @@ suite; `-DTOE_INSTALL=ON` to emit `find_package` support.
   takes to check a claim to speak it: test vectors for a codec in any
   language ([docs/thp-vectors.json](docs/thp-vectors.json), and a Python
   codec that passes them, `tools/thp_vectors.py`), a checker for hosts
-  (`thp-check -- <command>`), and a whole host with no emulator in one file
-  (`thp-host`, `tools/thp_host.cpp`)
+  (`thp-check -- <command>`) and one for terminals (`thp-check --terminal`,
+  a host whose one tab is the report), a whole host with no emulator in one
+  file (`thp-host`, `tools/thp_host.cpp`), and a whole terminal with no
+  screen in another (`tools/thp_term.py`: `thp_term.py -- ssh dev thp-host
+  --stdio` is a session that outlives its window)
 
 ## License
 

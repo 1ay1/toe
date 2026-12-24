@@ -133,8 +133,9 @@ if(TOE_BUILD_TOOLS)
     add_executable(toe_term tools/toe_term.cpp)
     target_link_libraries(toe_term PRIVATE toe::toe util)
     # THP (docs/THP.md §12.3): thp-check holds a host to the spec over its
-    # stdio; thp-host is a whole host with no emulator, small enough to read.
-    add_executable(thp-check tools/thp_check.cpp)
+    # stdio (and, as --terminal, is the host that holds a terminal to it);
+    # thp-host is a whole host with no emulator, small enough to read.
+    add_executable(thp-check tools/thp_check.cpp tools/thp_check_terminal.cpp)
     target_link_libraries(thp-check PRIVATE toe::toe)
     add_executable(thp-host tools/thp_host.cpp)
     target_link_libraries(thp-host PRIVATE toe::toe util)

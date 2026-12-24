@@ -92,6 +92,15 @@ if(TARGET thp-check AND TARGET thp-host)
   add_test(NAME thp_host
            COMMAND thp-check -- $<TARGET_FILE:thp-host> --stdio --socket ${CMAKE_CURRENT_BINARY_DIR}/thp-host-test/sock)
   set_tests_properties(thp_host PROPERTIES TIMEOUT 120)
+  # ...and a terminal written from the spec alone (tools/thp_term.py) shows
+  # thp-host's tabs, and passes thp-check --terminal: both halves checked by
+  # code that shares nothing with what it checks.
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME thp_term
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/thp_term_test.py ${PROJECT_SOURCE_DIR}/tools/thp_term.py
+                     $<TARGET_FILE:thp-host> $<TARGET_FILE:thp-check> ${CMAKE_CURRENT_BINARY_DIR}/thp-term-test)
+    set_tests_properties(thp_term PROPERTIES TIMEOUT 120)
+  endif()
 endif()
 
 add_executable(graphics_test graphics_test.cpp)

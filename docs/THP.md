@@ -8,6 +8,8 @@ Draft 3 · protocol version 2 · a proposal, open for review. MIT.
   (Appendix B).
 - A checker for a host, and a host small enough to read in one sitting:
   `thp-check` and `thp-host` (§12.3).
+- A checker for a terminal, and a terminal small enough to read in one
+  sitting: `thp-check --terminal` and `tools/thp_term.py` (§12.3).
 - What ships today and what is only written down: §15. What changed since
   draft 2: Appendix E.
 
@@ -52,7 +54,9 @@ machine or another, the day you ship it.
 
 That is levels 1 and 2 of §12: a dozen message types behind a 13-byte
 frame header, and no change to how a tab is drawn. Appendix D walks
-through it. Everything past that (surviving reboots, forwards, relays) is
+through it, `tools/thp_term.py` is all of it in 250 lines of Python, and
+`thp-check --terminal` tells you when yours is right (§12.3). Everything
+past that (surviving reboots, forwards, relays) is
 optional and asked for by name.
 
 **What a tab survives.** Each row is a mechanism in this spec, not a
@@ -596,7 +600,12 @@ is no more secret than scrollback, and no less.
 - A host MUST NOT have more than `window` bytes of `out` for a tab sent and
   not covered by an `ack`. The window is the terminal's caps `window=`
   value, 1 MiB if absent.
-- A terminal acks after it has *processed* output, not merely received it.
+- A terminal acks after it has *processed* output, not merely received it,
+  and often enough that a host never stops for a terminal that keeps up:
+  it MUST NOT leave more than half its window processed and unacked. How
+  often beyond that is its own choice (every frame, every 64 KiB, a
+  quarter of a window). An ack is a count, and a host takes the highest it
+  was given.
 - What a host does with output beyond the window is its own choice:
   - stop reading the pty, which throttles the program as a terminal would;
   - buffer it;
@@ -607,8 +616,9 @@ is no more secret than scrollback, and no less.
   its stream last started from (the offset it resumed at, or the last
   snapshot's `at`): a terminal that stops reading is owed one snapshot and
   one window, not one after another for as long as the program prints.
-- A terminal acks a snapshot as it acks output: `ack(at)` once it has
-  read it.
+- A snapshot counts as output read up to its `at`: the terminal's count,
+  and so its acks, go on from there. No ack is owed for the snapshot
+  itself.
 
 ### 7.1 Liveness
 
@@ -888,8 +898,41 @@ A claim to speak THP is checked, not read:
   the measure of the claim on this page that a host is a few hundred
   lines.
 
-A checker for terminals, driving one through the in-band carrier, is the
-missing piece (§15).
+  Then it is checked the same way a host is. `thp-check --terminal` is a
+  host on its stdin and stdout: point the terminal at it as at any host
+  (`ssh dev thp-check --terminal`, or the command alone). It lists one
+  tab, and that tab's screen is the report, written as each thing is
+  found out; the same lines go to a file, since a terminal that fails
+  early shows nothing. It asks two things of the person: type a word,
+  and take the tab back when the terminal offers it. Half way it drops
+  the link on purpose, and what the terminal attaches with when it comes
+  back is the heart of the protocol.
+
+  ```
+    ok    §4.1  the terminal speaks first, and `hello` is its first frame
+    ok    §6    `have` is nothing for a tab it never showed
+    ok    §8    a snapshot made for another size (80x23) is answered with `size`
+    ok    §7    a whole window of output (1024 KiB) is read and acked: half of it or less is left unacked
+    ok    §6    after the link dropped it attaches with `have`: the byte it had read up to
+    ok    §8    sent `error` 5, it does not take the tab back by itself
+    …
+  PASS: 13 held, 0 failed, 0 notes
+  ```
+
+  `--trace` writes every frame the terminal sent beside the report.
+- **A terminal to read**: `tools/thp_term.py` is levels 1 and 2 in one
+  Python file, written from this document and the codec above. It has no
+  screen of its own (the terminal it runs in draws), so what is left is
+  exactly what a terminal adds to show a THP tab. `thp_term.py -- ssh
+  dev thp-host --stdio` is a session that outlives the window. It passes
+  `thp-check --terminal`, it shows `hand keep`'s tabs unchanged, and two
+  copies of it with one rule broken each are failed by the checker on
+  that rule's line alone (`tests/thp_term_test.py`).
+
+So each half is checked by code that shares nothing with it: the C++ host
+by a terminal written from the document, and that terminal by the
+checker. What the terminal checker cannot see is the screen. That a
+snapshot is drawn right is still the terminal maker's to look at.
 
 ## 13. Channels: forwards, proxies, agents
 
@@ -1012,20 +1055,21 @@ A proposal earns trust by saying what runs. As of this draft:
 | frames, codec, evolution rules (§3) | yes | toe `thp.hpp`; an independent Python codec passes the vectors | hand, `thp-host` |
 | direct transport, levels 1–5 (§5–§8, §12) | yes | checked by `thp-check` | `hand keep` (host), hand's relay (terminal) |
 | a host with no emulator, levels 1–4 | yes | `thp-host`, checked by `thp-check` | reference only |
+| a terminal, levels 1–2 | yes | `tools/thp_term.py`, checked by `thp-check --terminal` | reference only |
 | handoff (§2.3) | yes | — | hand: every local tab, POSIX and ConPTY |
 | restored tabs (§6.1), in-place upgrade (§12.2) | yes | — | `hand keep` |
 | relays (§11) | yes | — | `hand keep`, in daily use over ssh |
 | channels (§13) | yes | codec | nothing yet |
 | size marks (§8.1) | yes | host side in `thp-host` | no terminal yet |
 | in-band transport (§2.2, §4.2) | yes | toe `inband.hpp` (carrier, scanner, tests) | nothing yet: no host asks, no terminal answers |
-| a second, independent terminal | — | — | wanted |
+| a second terminal emulator that ships it | — | — | wanted |
 
 Two things follow. The in-band carrier and channels are the parts most
 open to change: their bytes are fixed by tests, but nobody has lived with
 them. And every
 shipped implementation so far comes from one codebase; the vectors, the
-Python codec, `thp-check` and `thp-host` exist so that the next one need
-not.
+Python codec and terminal, `thp-check` both ways round and `thp-host`
+exist so that the next one need not.
 
 Comments, corrections and implementations: the repository this file is in.
 
@@ -1150,13 +1194,17 @@ a passthrough for every escape sequence you support, a second scrollback.
 Three things are easy to get wrong:
 
 - **Ack what you have processed**, not what you have received (§7), and
-  do ack: a host stops at `window` bytes.
+  do ack, before half your window is unacked: a host stops at `window`
+  bytes.
 - **Read a snapshot at the size it says** (§8 rule 3), then resize.
 - **Never take a tab back by yourself** (§8): only on the user's word.
 
 The other end, to test against: `thp-host` (§12.3), over its socket or
-`ssh dev thp-host --stdio`. A host is the same exercise from the other
-side, and `tools/thp_host.cpp` is one, whole, to read before you write.
+`ssh dev thp-host --stdio`. The table above as a program you can run:
+`tools/thp_term.py`. And when yours shows a tab, `thp-check --terminal`
+is the host that says whether it keeps the rules. A host is the same
+exercise from the other side, and `tools/thp_host.cpp` is one, whole, to
+read before you write.
 
 ## Appendix E. Changes since draft 2
 
@@ -1180,12 +1228,14 @@ Nothing on the wire was removed or renumbered: a draft 2 peer and a draft
   said not to attach (§5).
 - **Flow**: a host may skip ahead only once the terminal has acked where
   its stream last started (§7). Draft 2 let a host send a terminal that
-  had stopped reading one snapshot after another.
+  had stopped reading one snapshot after another. And a terminal's acks
+  have a bound: half its window, where draft 2 said only that it acks.
 - **In-band links** gained the rules a tty needs (§2.2): the host owns
   its tty, and a terminal stops sending on a link that has gone quiet.
 - **Type numbers `0x80–0xbf` are registered** (§3, Appendix C).
-- **Proof**: test vectors, a checker for hosts, a reference host with no
-  emulator (§12.3), and a status table (§15).
+- **Proof**: test vectors, a checker for hosts and one for terminals, a
+  reference host with no emulator and a reference terminal with no
+  screen (§12.3), and a status table (§15).
 
 ## Appendix F. Numbers
 
