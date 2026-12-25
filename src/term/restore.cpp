@@ -276,6 +276,10 @@ void paint_restore(std::string &out, const Model &m) {
             else out += '-';
             out += ',';
             hex(out, b.cwd);
+            if (!b.line.empty()) {   // (an older end stops reading at the folder)
+                out += ',';
+                hex(out, b.line);
+            }
         }
         out += "\x1b\\";
     }
@@ -319,6 +323,7 @@ bool apply_cmdlog(Model &m, std::string_view payload) {
             b.exit_code = v;
         }
         b.cwd = f.unhex();
+        b.line = f.unhex();   // (none from an older end: read off the rows)
         if (!f.ok) return false;
         if (b.prompt_row >= 0) blocks.push_back(std::move(b));   // (its prompt fell off this end's history: gone)
     }

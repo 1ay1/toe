@@ -52,6 +52,11 @@ struct CommandBlock {
 
     std::optional<int> exit_code{}; // D: set on completion; nullopt while running
     std::string cwd{};              // OSC 7 working dir captured at prompt time
+    // C: the command as it was typed, read off the screen while it still
+    // stood there (a program that draws over its own command line, or clears
+    // the screen, leaves rows that no longer say it). Empty: not captured
+    // (a log from an older end), read input_row..output_row instead.
+    std::string line{};
 
     std::int64_t start_ms{0};    // wall-clock at C (output start), 0 if unknown
     std::int64_t end_ms{0};      // wall-clock at D (finish),        0 if unknown
@@ -137,10 +142,11 @@ public:
     }
 
     // C: output begins; the command has been submitted.
-    void mark_output(std::int64_t abs_row, std::int64_t now_ms) {
+    void mark_output(std::int64_t abs_row, std::int64_t now_ms, std::string line = {}) {
         if (auto *b = open_block()) {
             b->output_row = abs_row;
             b->start_ms = now_ms;
+            b->line = std::move(line);
         }
         zone_ = ShellZone::output;
         ++generation_;

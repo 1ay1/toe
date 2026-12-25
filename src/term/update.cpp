@@ -548,7 +548,24 @@ void handle_osc(Model &m, std::string_view d, Cmds &out, std::int64_t now_ms, bo
         m.shell_zone = Model::ShellZone::command;
     } else if (d == "133;C" || d.starts_with("133;C;")) {
         // FTCS_COMMAND_EXECUTED: output starts (Enter pressed).
-        m.commands.mark_output(cursor_abs_row(m), now_ms);
+        // the typed line, while it still stands on the screen: what the
+        // command draws next may cover it
+        std::string line;
+        if (!m.commands.blocks().empty()) {
+            const auto &b = m.commands.blocks().back();
+            if (b.input_row >= 0 && b.output_row < 0 && !b.finished()) {
+                const std::int64_t now = cursor_abs_row(m);
+                line = m.screen.text_between_abs(b.input_row, std::max(now, b.input_row + 1), b.input_col);
+                while (!line.empty() && (line.back() == ' ' || line.back() == '\n' || line.back() == '\t')) line.pop_back();
+                constexpr std::size_t kMaxLine = 2048;   // a pasted script is not a title
+                if (line.size() > kMaxLine) {
+                    std::size_t cut = kMaxLine;
+                    while (cut > 0 && (static_cast<unsigned char>(line[cut]) & 0xC0) == 0x80) --cut;   // not inside a character
+                    line.resize(cut);
+                }
+            }
+        }
+        m.commands.mark_output(cursor_abs_row(m), now_ms, std::move(line));
         m.shell_zone = Model::ShellZone::output;
         m.live = {};
     } else if (d == "133;D" || d.starts_with("133;D;")) {
@@ -593,7 +610,9 @@ static std::pair<std::string, std::string> resolve_block_text(const Model &m,
                                                              bool want_output) {
     const Screen &scr = m.screen;
     std::string command, output;
-    if (b.input_row >= 0) {
+    if (!b.line.empty()) {
+        command = b.line;
+    } else if (b.input_row >= 0) {
         std::int64_t cmd_end = (b.output_row > b.input_row) ? b.output_row : b.input_row + 1;
         if (b.output_row < 0) cmd_end = scr.total_rows();
         if (cmd_end <= b.input_row) cmd_end = b.input_row + 1;

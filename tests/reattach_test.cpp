@@ -77,7 +77,7 @@ std::vector<Feature> features() {
                  [](const term::Model &m) {
                      std::string s = num(static_cast<long long>(m.commands.size())) + " zone " + num(static_cast<int>(m.commands.zone()));
                      for (const auto &b : m.commands.blocks())
-                         s += " [" + num(b.prompt_row) + " " + num(b.output_row) + " " + (b.exit_code ? num(*b.exit_code) : std::string{"-"}) + "]";
+                         s += " [" + num(b.prompt_row) + " " + num(b.output_row) + " " + (b.exit_code ? num(*b.exit_code) : std::string{"-"}) + " " + b.line + "]";
                      return s;
                  }});
     f.push_back({"colours a program set (OSC 4/10/11/12)",

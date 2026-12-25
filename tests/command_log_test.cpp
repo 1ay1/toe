@@ -65,6 +65,15 @@ int main() {
     std::int64_t out_start = (b.output_row > b.input_row) ? b.output_row : b.input_row + 1;
     std::string out_text = m.screen.text_between_abs(out_start, b.end_row);
     ok(out_text == "hi", "output text resolves to 'hi'");
+    ok(b.line == "echo hi", "the typed line is kept with the block");
+    {   // a program that draws over its own command line: the block still says what was typed
+        term::Model t{cfg, Extent{80, 24}};
+        feed(t, ftcs('A') + "$ " + ftcs('B') + "edit notes.txt\r\n" + ftcs('C'));
+        feed(t, "\x1b[2J\x1b[H" "306 lines\r\nloaded: notes.txt\r\n");
+        const auto &tb = t.commands.blocks().back();
+        const std::string rows = t.screen.text_between_abs(tb.input_row, std::max(tb.output_row, tb.input_row + 1), tb.input_col);
+        ok(tb.line == "edit notes.txt" && rows != tb.line, "...whatever the program drew over the rows it was typed on");
+    }
 
     // --- a failing command --------------------------------------------------
     feed(m, ftcs('A'));
