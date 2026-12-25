@@ -27,15 +27,19 @@ void title(std::string &out, int which, const std::string &t) {
 }
 
 /// History and the live screen of `s`, as lines: the terminal scrolls the
-/// ones above the screen into its own history, exactly as many as `s` holds.
-void lines(std::string &out, const Screen &s) {
+/// ones above the screen into its own history, exactly as many as `s` holds
+/// (or the newest `history` of them).
+void lines(std::string &out, const Screen &s, std::size_t history) {
     const std::int64_t live_top = s.viewport_to_abs(0) + s.scroll_offset();
-    paint_lines(out, s, 0, live_top + s.size().rows);
+    const std::int64_t first = static_cast<std::uint64_t>(live_top) > history ? live_top - static_cast<std::int64_t>(history) : 0;
+    paint_lines(out, s, first, live_top + s.size().rows);
 }
 
 }  // namespace
 
-std::string vt_snapshot(const Model &m) {
+std::string vt_snapshot(const Model &m) { return vt_snapshot(m, static_cast<std::size_t>(-1)); }
+
+std::string vt_snapshot(const Model &m, std::size_t history) {
     const Screen &s = m.screen;
     std::string out;
     out.reserve(static_cast<std::size_t>(s.size().cols) * static_cast<std::size_t>(s.size().rows) * 2);
@@ -47,14 +51,14 @@ std::string vt_snapshot(const Model &m) {
         under.emplace(m.cfg, s.size());
         if (unpack(*under, pack(m))) {
             (void)feed_output(*under, "\x1b[?1049l");
-            lines(out, under->screen);
+            lines(out, under->screen, history);
             // where the program found the cursor: ?1049h saves it, ?1049l restores it
             place_cursor(out, under->screen);
         }
         out += "\x1b[?1049h";   // save the cursor, enter the (cleared) alternate screen
         paint_rows(out, s, 0, s.size().rows - 1);
     } else {
-        lines(out, s);
+        lines(out, s, history);
     }
 
     const Screen::CursorState st = s.cursor_state();

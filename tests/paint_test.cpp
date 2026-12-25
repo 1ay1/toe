@@ -296,6 +296,31 @@ void test_snapshot() {
     snapshot_case(hist + "$ vim\r\n\x1b[?1049h\x1b[H\x1b[2Jvim's own screen\x1b[4;2Hcursor", "\x1b[?1049lback at the prompt",
                   "vim on the alternate screen, the shell under it");
     snapshot_case("$ less\x1b[?1049h\x1b[?1h\x1b=\x1b[Hpage 1", "\x1b[?1049l\x1b[?1l\x1b>$ ", "less, keys in application mode");
+    // the screen alone (a host skipping a slow link ahead): the same screen, the
+    // cursor, the title -- and of the history, the newest rows asked for
+    for (const std::size_t keep : {std::size_t{0}, std::size_t{5}}) {
+        term::Model a = model(30, 6);
+        (void)term::feed_output(a, hist + "\x1b]2;thin\x07$ here");
+        term::Model b = model(30, 6);
+        (void)term::feed_output(b, term::vt_snapshot(a, keep));
+        const std::string what = "the screen and " + std::to_string(keep) + " rows above it";
+        const auto row = [](const term::Model &m, std::int64_t abs) {
+            std::string s;
+            for (const auto &c : m.screen.abs_row_cells(abs)) s.push_back(c.cp > 0 && c.cp < 0x80 ? static_cast<char>(c.cp) : ' ');
+            return s;
+        };
+        bool rows_same = b.screen.history_rows() == static_cast<std::int32_t>(keep);
+        for (std::int64_t r = 0; r < static_cast<std::int64_t>(keep) + 6 && rows_same; ++r)
+            rows_same = row(b, r) == row(a, a.screen.history_rows() - static_cast<std::int64_t>(keep) + r);
+        if (!same_screen(a, b, what.c_str()) || !rows_same || a.screen.window_title() != b.screen.window_title()) {
+            std::printf("FAIL %s: %d rows of history, rows the same %d, title '%s'\n", what.c_str(), b.screen.history_rows(), rows_same ? 1 : 0,
+                        b.screen.window_title().c_str());
+            ++failures;
+        }
+        (void)term::feed_output(a, "\r\nnext\r\nlines");
+        (void)term::feed_output(b, "\r\nnext\r\nlines");
+        (void)same_screen(a, b, (what + ", then the program's next bytes").c_str());
+    }
     // random streams, as test_random
     static constexpr std::string_view pieces[] = {
         "a",        "word ",        "界",              "e\xcc\x81",  "\r\n",       "\r\n",          "\x1b[1m",

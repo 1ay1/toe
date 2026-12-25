@@ -29,6 +29,12 @@ namespace toe::term {
 /// the escapes its pens need.
 [[nodiscard]] std::string vt_snapshot(const Model &m);
 
+/// ...with the newest `history` rows of its history alone (0: the screen and
+/// nothing above it). For a host that skips a slow link ahead (THP §7): the
+/// screen now is a few KB, the screen with ten thousand lines above it is
+/// megabytes, and the whole follows once the link has caught up.
+[[nodiscard]] std::string vt_snapshot(const Model &m, std::size_t history);
+
 }  // namespace toe::term
 
 #endif  // TOE_TERM_SNAPSHOT_HPP

@@ -617,8 +617,18 @@ is no more secret than scrollback, and no less.
   snapshot's `at`): a terminal that stops reading is owed one snapshot and
   one window, not one after another for as long as the program prints.
 - A snapshot counts as output read up to its `at`: the terminal's count,
-  and so its acks, go on from there. No ack is owed for the snapshot
-  itself.
+  and so its acks, go on from there. A terminal acks a snapshot's `at`
+  once it has processed the snapshot, as it would output: a program may
+  have run past that screen before a byte could follow it (the host no
+  longer holds what comes next), and then that ack is the only one there
+  can be. A host that hears nothing of the kind from a terminal that
+  still reads and speaks (an older one) SHOULD NOT leave its tab standing
+  for good: it MAY skip it ahead again once the terminal has taken all it
+  was sent and has been heard from since.
+- A host need not send a screen with all its history every time it skips
+  ahead. Where both sides have agreed to it (an extension: Appendix C), a
+  skip ahead MAY carry the screen alone, and the whole follows once the
+  terminal has caught up or the program has stopped.
 
 ### 7.1 Liveness
 
@@ -1142,6 +1152,7 @@ and a name without `x-`.
 | 0x89 | `named` | T→H | `x-hand-title` | `tab:u64` `title:str`: the tab's title, from the terminal that reads its output (a handed-off tab is read by nobody else) |
 | 0x8a | `peek` | T→H | `x-hand-peek` | `req:u32` `tab:u64` `have:u64` `wait:u8`: the tab's screen as it is now, unless it is still as at `have`; with `wait`, held until it changes |
 | 0x8b | `peeked` | H→T | `x-hand-peek` | `req:u32` `tab:u64` `state:u8` (0 screen, 1 same, 2 none) `at:u64` `cols:u16` `rows:u16` `why:str` `data:bytes` |
+| 0x8c | `part` | H→T | `x-hand-parts` (the terminal lists it) | `tab:u64` `first:u8` `thin:u8` `data:bytes`: what the data of the tab's next `snapshot` begins with (`first` 1 starts over); `thin` 1: that snapshot is the screen without its history, and the whole follows |
 
 These carry their tab in the body; the frame's `tab` is 0. The records
 (`PlaceInfo`, `OpenTab`) and every field's meaning are in hand's
@@ -1158,6 +1169,16 @@ What they are for, since any host and terminal may want the same:
   the size its terminal gave it.
 - **`named`** lets the terminal that reads a tab's output tell the host
   the title its program set, so every other terminal lists it by name.
+- **`part`** is for a link that carries many tabs (a relay's, §11). A
+  snapshot is one frame, and a screen with ten thousand lines above it is
+  megabytes: on a shared link that frame is in front of every other tab's
+  next byte for as long as the link takes to carry it. In parts of an
+  `out` frame's size the other tabs' output goes between them. And a
+  flood that outruns the link is one skip ahead after another (§7), each
+  one's history thrown away by the next: a `thin` snapshot is the screen
+  alone, and the host sends the whole once the terminal has caught up or
+  the program has stopped. A terminal that loses the link while its last
+  snapshot was thin attaches again with no `have`.
 
 Caps that carry no frames: `x-hand-sized` (what version 2 now says for
 every host: no resume across a change of size, §8), `x-hand-held` (this
@@ -1235,7 +1256,11 @@ Nothing on the wire was removed or renumbered: a draft 2 peer and a draft
 - **Flow**: a host may skip ahead only once the terminal has acked where
   its stream last started (§7). Draft 2 let a host send a terminal that
   had stopped reading one snapshot after another. And a terminal's acks
-  have a bound: half its window, where draft 2 said only that it acks.
+  have a bound: half its window, where draft 2 said only that it acks. A
+  terminal acks a snapshot's `at` once it has processed it: the first
+  text of this draft said no ack was owed for a snapshot, which left a
+  tab standing for good when its program ran past the screen before any
+  output could follow it.
 - **In-band links** gained the rules a tty needs (§2.2): the host owns
   its tty, and a terminal stops sending on a link that has gone quiet.
 - **Relays are one hop** (§11). Draft 2 had places compose (`dev/pi`),
