@@ -773,9 +773,15 @@ network and your reboot at once.
 
 - Ids are per link. A relay maps them.
 - A relay lists each relayed tab with `TabInfo.place` set to where it runs
-  (`dev`). Places compose with `/`: dev's keeper relaying pi gives `pi`,
-  and the keeper on your machine relaying that tab gives `dev/pi`. A
-  host's own tabs have place `""`.
+  (`dev`). A host's own tabs have place `""`.
+- **One hop.** A relay relays a host's own tabs, never tabs that host
+  relays in turn: a relay ignores a `TabInfo` that reaches it with `place`
+  set, and a host lists only its own tabs to a terminal it knows to be a
+  relay. Two machines that reach each other would otherwise each list the
+  other's copies as new tabs, without end, and ending a copy would end the
+  one program behind all of them. To reach pi, link pi.
+- A relay that finds its own `instance` in the `hello` of a host it reached
+  has reached itself, and closes the link.
 - **Hop by hop.** A relay is a full host to its terminals. It keeps each
   relayed tab's output, offsets and checkpoints as it keeps its own, and it
   resumes its upstream link by the upstream's offsets (`attach.have`). So a
@@ -1232,6 +1238,9 @@ Nothing on the wire was removed or renumbered: a draft 2 peer and a draft
   have a bound: half its window, where draft 2 said only that it acks.
 - **In-band links** gained the rules a tty needs (§2.2): the host owns
   its tty, and a terminal stops sending on a link that has gone quiet.
+- **Relays are one hop** (§11). Draft 2 had places compose (`dev/pi`),
+  which let two relays that reach each other list each other's copies
+  without end. A relay ignores a tab that arrives with a place.
 - **Type numbers `0x80–0xbf` are registered** (§3, Appendix C).
 - **Proof**: test vectors, a checker for hosts and one for terminals, a
   reference host with no emulator and a reference terminal with no
