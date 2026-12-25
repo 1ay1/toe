@@ -629,6 +629,24 @@ is no more secret than scrollback, and no less.
   ahead. Where both sides have agreed to it (an extension: Appendix C), a
   skip ahead MAY carry the screen alone, and the whole follows once the
   terminal has caught up or the program has stopped.
+- The window bounds what a terminal has not *processed*. It says nothing
+  of what a network holds: a TCP send buffer and an ssh channel take
+  megabytes ahead of what the link has carried, every tab of a link shares
+  that one stream, and a key's echo in one tab waits behind all of another
+  tab's flood that is in it. A window that is 11 ms of a LAN is two
+  seconds of a phone. A host SHOULD therefore also bound what it has *on
+  its way*, by what the link carries:
+  - a `ping` (§7.1) in the host's stream is a mark: its `pong` says every
+    byte before it has arrived;
+  - what arrives between marks, over a span no shorter than a round trip
+    (links pass bursts), is what the link carries; a mark sent with
+    nothing before it times the round trip;
+  - no more of a flood or a screen goes than the link carries in a round
+    trip and a moment (hand: 12 ms). Less than the round trip's worth
+    and a far link stands empty; a little is sent whatever is on its way
+    (an echo, a prompt).
+  Nothing is asked of the terminal but what `ping` asks already: an
+  answer at once. A host MUST NOT wait for a `pong` for good.
 
 ### 7.1 Liveness
 
@@ -1260,7 +1278,10 @@ Nothing on the wire was removed or renumbered: a draft 2 peer and a draft
   terminal acks a snapshot's `at` once it has processed it: the first
   text of this draft said no ack was owed for a snapshot, which left a
   tab standing for good when its program ran past the screen before any
-  output could follow it.
+  output could follow it. And a host is told to bound what it has on its
+  way by what the link carries, with `ping` as a mark in its stream: the
+  window alone left a key's echo seconds behind another tab's flood on a
+  slow link.
 - **In-band links** gained the rules a tty needs (§2.2): the host owns
   its tty, and a terminal stops sending on a link that has gone quiet.
 - **Relays are one hop** (§11). Draft 2 had places compose (`dev/pi`),
