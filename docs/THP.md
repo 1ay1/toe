@@ -646,6 +646,14 @@ is no more secret than scrollback, and no less.
     on an empty link are no full link (what is on its way is queued when
     it has been for longer than the round trip, not when it is much). A
     mark never answered says nothing of the link at all;
+  - a span goes on across a moment the link is empty. A host that holds
+    a flood to little on its way sees a near link run empty between one
+    mark and the next: started anew each time, no span is ever a span
+    long, nothing says what the link carries, and whatever put it at
+    little keeps it there (hand 0.6.4: one `pong` 50 ms late on an idle
+    link, then 8 KB on its way at most and a flood at 7 MB/s for that
+    link's life, on a LAN that carries 11.5). A span starts anew once
+    the link has stood empty for as long as a span is at least;
   - no more of a flood or a screen goes than the link carries in a round
     trip and a moment (hand: 12 ms). Less than the round trip's worth
     and a far link stands empty; a little is sent whatever is on its way
@@ -830,6 +838,35 @@ network and your reboot at once.
 - Keys typed while the upstream link is down are dropped, not queued: a
   late `rm` is worse than a lost one. Keys lost in flight are counted by
   the upstream's `took` (§5.2), which the relay checks on every reattach.
+- **More than one link.** A link over a network is one stream, and a
+  packet lost in it holds back every tab's bytes behind it until it is sent
+  again: a quiet tab stands still behind another tab's flood, whatever the
+  host keeps on its way (§7). A relay MAY hold a second link to the same
+  host (the same command, run again: a connection of its own) and show the
+  tabs that print most on it. The host needs to know nothing of it: `attach`
+  takes a tab, and the link that had it is sent `error` 5 (§8). So, to move
+  a tab from link A to link B, the relay
+  - sends `attach` on B with `have` set to the offset A has brought it to,
+    and goes on reading the tab on A;
+  - keeps what B says of the tab, unread, until A says `error` 5 for it.
+    The host sent A everything up to some offset before that, and sends B
+    everything from `have`: of B's stream the relay skips what A brought
+    past `have`. A `snapshot` on B starts the stream over, and nothing of
+    what follows it is skipped;
+  - acks on B from `have`: the host counts B's window from where B was
+    asked, so what A brought past `have` is acked on B as B brings it again
+    (acked only for bytes that are new, B is owed an ack that never comes
+    whenever more than the ack interval was still to come by A);
+  - holds the keys typed from the `attach` until B's `took`, and sends them
+    on B after it. On A they could arrive after the host has given the tab
+    to B, and a host drops the keys of a link that does not show the tab.
+    Keys A lost are counted by B's `took`, as on any reattach.
+
+  An `ended` on A before its `error` 5 ends the tab: all of its output came
+  by A. A's link dropping before it is the same as its `error` 5. B's
+  `hello` names the host's `instance`: a second link answered by another
+  host is closed. A host's listing (`tabs`) comes on every link; a tab
+  missing from it is gone when the link that shows the tab says so.
 - **A relay that restarts** (its machine rebooted) loses only its links,
   never the upstream's programs. A relay that lists `restore` keeps, with
   each relayed tab's screen, how it reached the place and the upstream's
@@ -1291,7 +1328,9 @@ Nothing on the wire was removed or renumbered: a draft 2 peer and a draft
   its tty, and a terminal stops sending on a link that has gone quiet.
 - **Relays are one hop** (§11). Draft 2 had places compose (`dev/pi`),
   which let two relays that reach each other list each other's copies
-  without end. A relay ignores a tab that arrives with a place.
+  without end. A relay ignores a tab that arrives with a place. And a
+  relay may reach a host by more than one link, with what moving a tab
+  between them takes (nothing new on the wire).
 - **Type numbers `0x80–0xbf` are registered** (§3, Appendix C).
 - **Proof**: test vectors, a checker for hosts and one for terminals, a
   reference host with no emulator and a reference terminal with no
