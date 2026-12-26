@@ -95,6 +95,54 @@ int main() {
                 round_trips<Down>(Ping{.id = 2}) && round_trips<Down>(Pong{.id = 1ull << 50});
     ok(down, "thp: every host->terminal message round-trips");
 
+    // ── megabytes: the decoder takes a big frame's bytes, it does not copy them ──
+    // (a checkpoint or a snapshot is a screen with its history; the frame's body
+    // becomes the message's `data` -- the same bytes whichever way it was read)
+    {
+        std::string big(3u << 20, '\0');
+        for (std::size_t i = 0; i < big.size(); ++i) big[i] = static_cast<char>((i * 2654435761u) >> 24);
+        const Checkpoint cp{.tab = t, .at = 1ull << 33, .format = "x-toe-pack-1", .data = {big}};
+        const Out small{.tab = t, .data = {"tail"}};
+        const Out mid{.tab = t, .data = {big.substr(0, 20000)}};   // (over what is taken, under what takes the buffer)
+        bool same = round_trips<Up>(cp) && round_trips<Down>(mid) && round_trips<Down>(Snapshot{.tab = t, .at = 7, .format = "vt", .cols = 200, .rows = 50, .data = {big}});
+        // alone in one feed; a byte at a time at its end; with a frame before and after
+        {
+            Decoder<Up> d;
+            d.feed(encode(cp));
+            const auto m = d.next();
+            same = same && m && std::get<Checkpoint>(*m) == cp && !d.next() && d.pending().empty();
+            d.feed(encode(Ack{.tab = t, .upto = 5}));   // (the decoder goes on after its buffer was taken)
+            const auto a = d.next();
+            same = same && a && std::get<Ack>(*a).upto == 5;
+        }
+        {
+            const std::string w = encode(cp);
+            Decoder<Up> d;
+            d.feed(std::string_view{w}.substr(0, w.size() - 3));
+            same = same && !d.next();
+            for (std::size_t i = w.size() - 3; i < w.size(); ++i) d.feed(std::string_view{w}.substr(i, 1));
+            const auto m = d.next();
+            same = same && m && std::get<Checkpoint>(*m) == cp;
+        }
+        {
+            Decoder<Down> d;
+            const Snapshot snap{.tab = t, .at = 9, .format = "vt", .cols = 80, .rows = 24, .data = {big}};
+            d.feed(encode(small) + encode(snap) + encode(mid) + encode(small));
+            const auto a = d.next(), b = d.next(), c = d.next(), e = d.next();
+            same = same && a && b && c && e && std::get<Out>(*a) == small && std::get<Snapshot>(*b) == snap && std::get<Out>(*c) == mid &&
+                   std::get<Out>(*e) == small && !d.next() && !d.bad();
+        }
+        // a frame decoded by hand from one kept (the caller's own): not taken from
+        {
+            Decoder<Up> d;
+            d.feed(encode(cp));
+            auto f = d.raw();
+            const auto m = f ? decode<Up>(*f) : std::nullopt;
+            same = same && f && m && std::get<Checkpoint>(*m) == cp && f->body.size() > big.size();
+        }
+        ok(same, "thp: a frame of megabytes comes out byte for byte: alone, in pieces, between other frames, and from a frame its caller keeps");
+    }
+
     // ── §3 evolution rules ────────────────────────────────────────────────
     {
         // a frame this side does not know, then a known one: skipped, not fatal

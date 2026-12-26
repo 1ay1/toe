@@ -512,6 +512,18 @@ class Reader {
         at_ += n;
     }
     void get(Bytes& b) {
+        // (the frame's own string, when it may be had: a checkpoint or a
+        // snapshot is megabytes, and a copy of it is that much new memory
+        // on the thread that serves the link)
+        if (owner_ != nullptr && left() >= kTake) {
+            owner_->erase(0, at_);
+            b.data = std::move(*owner_);
+            owner_->clear();
+            owner_ = nullptr;
+            s_ = {};
+            at_ = 0;
+            return;
+        }
         b.data.assign(s_.substr(at_));
         at_ = s_.size();
     }
@@ -557,12 +569,20 @@ class Reader {
         in.get_fields(r);
         at_ += n;
     }
+    /// `body` is all this reads (from its first byte), and nobody needs it
+    /// after: a `Bytes` field -- the rest of the body, the last field --
+    /// takes the string itself.
+    void may_take(std::string& body) noexcept {
+        if (s_.data() == body.data() && s_.size() == body.size()) owner_ = &body;
+    }
 
   private:
+    static constexpr std::size_t kTake = 16u << 10;   ///< less than this is as soon copied
     void fail() noexcept { ok_ = false; at_ = s_.size(); }
     std::string_view s_;
     std::size_t at_ = 0;
     bool ok_ = true;
+    std::string* owner_ = nullptr;
 };
 
 /// `Bytes` only as a message's last field (it takes the rest of the body).
@@ -649,6 +669,28 @@ template <class Set>
     }(std::make_index_sequence<std::variant_size_v<Set>>{});
     return out;
 }
+/// ...of a frame nobody needs after: its bytes go into the message (a
+/// checkpoint, a snapshot, a part: megabytes) instead of a copy of them.
+template <class Set>
+[[nodiscard]] std::optional<Set> decode(Frame&& f) {
+    std::optional<Set> out;
+    [&]<std::size_t... I>(std::index_sequence<I...>) {
+        (void)((std::variant_alternative_t<I, Set>::type == f.type
+                    ? (out.emplace([&] {
+                           using M = std::variant_alternative_t<I, Set>;
+                           M m{};
+                           wire::Reader r{f.body};
+                           r.may_take(f.body);
+                           r.get_fields(m);
+                           if constexpr (TabBound<M>) m.tab = static_cast<TabId>(f.tab);
+                           return Set{std::in_place_index<I>, std::move(m)};
+                       }()),
+                       true)
+                    : false) ||
+               ...);
+    }(std::make_index_sequence<std::variant_size_v<Set>>{});
+    return out;
+}
 
 /// Splits a byte stream into frames, then types them for one direction.
 template <class Set>
@@ -658,7 +700,7 @@ class Decoder {
     /// The next message of this direction; unknown frames are skipped.
     std::optional<Set> next() {
         while (auto f = frame())
-            if (auto m = decode<Set>(*f)) return m;
+            if (auto m = decode<Set>(std::move(*f))) return m;
         return std::nullopt;
     }
     /// The next frame, untyped (a relay forwarding it, or a peer that must
