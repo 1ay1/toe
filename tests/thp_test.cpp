@@ -10,9 +10,11 @@
 // scanner finds THP strings and passes everything else through, byte for
 // byte, however the stream is chunked.
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <variant>
+#include <vector>
 
 #include "toe/thp/inband.hpp"
 #include "toe/thp/thp.hpp"
@@ -132,6 +134,29 @@ int main() {
             same = same && a && b && c && e && std::get<Out>(*a) == small && std::get<Snapshot>(*b) == snap && std::get<Out>(*c) == mid &&
                    std::get<Out>(*e) == small && !d.next() && !d.bad();
         }
+        // one behind the other, as a window sends its tabs', read a slice at a time (and
+        // slices of other sizes: the frame's end anywhere in one); what was fed and not
+        // yet framed is every byte fed, whatever room was made for it
+        for (const std::size_t slice : {std::size_t{1} << 20, std::size_t{70000}, std::size_t{4096} * 37 + 5}) {
+            const Checkpoint cp2{.tab = TabId{9}, .at = 77, .format = "x-toe-pack-1", .data = {big.substr(1, (2u << 20) + 3)}};
+            const std::string w = encode(Ack{.tab = t, .upto = 1}) + encode(cp) + encode(cp2) + encode(cp) + encode(Ack{.tab = t, .upto = 2}) + encode(cp2);
+            Decoder<Up> d;
+            std::vector<Up> got;
+            std::size_t fed = 0, framed = 0;
+            bool held = true;
+            for (std::size_t at = 0; at < w.size(); at += slice) {
+                d.feed(std::string_view{w}.substr(at, slice));
+                fed = std::min(w.size(), at + slice);
+                while (auto m = d.next()) {
+                    framed += std::visit([](const auto& x) { return encode(x).size(); }, *m);
+                    got.push_back(std::move(*m));
+                }
+                held = held && d.pending() == std::string_view{w}.substr(framed, fed - framed);
+            }
+            same = same && held && !d.bad() && got.size() == 6 && std::get<Ack>(got[0]).upto == 1 && std::get<Checkpoint>(got[1]) == cp &&
+                   std::get<Checkpoint>(got[2]) == cp2 && std::get<Checkpoint>(got[3]) == cp && std::get<Ack>(got[4]).upto == 2 &&
+                   std::get<Checkpoint>(got[5]) == cp2 && d.pending().empty();
+        }
         // a frame decoded by hand from one kept (the caller's own): not taken from
         {
             Decoder<Up> d;
@@ -140,7 +165,7 @@ int main() {
             const auto m = f ? decode<Up>(*f) : std::nullopt;
             same = same && f && m && std::get<Checkpoint>(*m) == cp && f->body.size() > big.size();
         }
-        ok(same, "thp: a frame of megabytes comes out byte for byte: alone, in pieces, between other frames, and from a frame its caller keeps");
+        ok(same, "thp: a frame of megabytes comes out byte for byte: alone, in pieces, between other frames, one behind another, and from a frame its caller keeps");
     }
 
     // ── §3 evolution rules ────────────────────────────────────────────────
