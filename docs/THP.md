@@ -641,6 +641,11 @@ is no more secret than scrollback, and no less.
   - what arrives between marks, over a span no shorter than a round trip
     (links pass bursts), is what the link carries; a mark sent with
     nothing before it times the round trip;
+  - that holds for a span the link was full in: one the host had no more
+    to send in says the least the link carries, and a few KB sent at once
+    on an empty link are no full link (what is on its way is queued when
+    it has been for longer than the round trip, not when it is much). A
+    mark never answered says nothing of the link at all;
   - no more of a flood or a screen goes than the link carries in a round
     trip and a moment (hand: 12 ms). Less than the round trip's worth
     and a far link stands empty; a little is sent whatever is on its way
